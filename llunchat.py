@@ -310,7 +310,8 @@ async def on_post(query, context, route, key):
         # Checked every time: they may have stopped being an admin.
         if not await can_post(context.bot, channel, route.me):
             raise Forbidden("not an admin")
-        await post_to_channel(context.bot, channel, query.message, tag(route.thread))
+        label = f"This message is sent by {tag(route.thread)}"
+        await post_to_channel(context.bot, channel, query.message, label)
     except (BadRequest, Forbidden):
         await query.answer(
             "Not posted. You and this bot must both be admins that can post there.",

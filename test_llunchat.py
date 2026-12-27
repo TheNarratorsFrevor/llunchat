@@ -154,7 +154,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_chat.return_value = NS(id=CHANNEL, type="channel", title="Mine")
         msg = await self.first_message()
         button = self.buttons(msg.copy.call_args)["post"]
-        label = llunchat.tag(llunchat.thread_id(PEPPER, OWNER, ANON))
+        label = f"This message is sent by {llunchat.tag(llunchat.thread_id(PEPPER, OWNER, ANON))}"
 
         query = await self.post(OWNER, button, text="hi")
         self.assertIn("/channel", query.answer.call_args.args[0])
