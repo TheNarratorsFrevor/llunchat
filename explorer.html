@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llunchat chain</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f4ee; --ink: #1d1c1a; --dim: #6a665e; --line: #d5d0c4; --mark: #b4421a; --ok: #20713f; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #171614; --ink: #ece8df; --dim: #a19b8f; --line: #3a3731; --mark: #ff9366; --ok: #7fd49b; } }
+  body { background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 2rem 1rem 4rem; }
+  a { color: inherit; }
+  h1 { font-size: 1.6rem; margin: 1rem 0 .25rem; }
+  h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  code, .hash { font-family: ui-monospace, monospace; font-size: .85rem; overflow-wrap: anywhere; }
+  .dim { color: var(--dim); }
+  .leaves { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.5rem, 1fr)); gap: 4px; padding: 0; list-style: none; }
+  .leaves li { border: 1px solid var(--line); padding: .3rem; text-align: center; font: .8rem ui-monospace, monospace; }
+  .leaves li.you { background: var(--mark); color: var(--bg); border-color: var(--mark); font-weight: 700; }
+  .chain { padding: 0; list-style: none; }
+  .chain li { border-left: 3px solid var(--line); padding: .3rem 0 .8rem 1rem; }
+  textarea { width: 100%; box-sizing: border-box; font: inherit; background: transparent; color: inherit; border: 1px solid var(--dim); padding: .5rem; }
+  button { font: inherit; padding: .4rem 1rem; margin-top: .5rem; }
+  .ok { color: var(--ok); } .bad { color: var(--mark); }
+</style>
+<main id="main"><p>Loading…</p></main>
+<script>
+"use strict";
+const main = document.getElementById("main");
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+const unhex = (hex) => Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const sha256 = async (...parts) =>
+  new Uint8Array(await crypto.subtle.digest("SHA-256", await new Blob(parts).arrayBuffer()));
+const get = async (url) => {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(response.status === 404 ? "There is no such block yet." : "Could not load the chain.");
+  return response.json();
+};
+const when = (block) => new Date(block.time * 1000).toLocaleString();
+
+async function merkleRoot(leaves) {
+  let level = leaves.map(unhex);
+  while (level.length > 1) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 2) next.push(await sha256(Uint8Array.of(1), level[i], level[i + 1]));
+    level = next;
+  }
+  return hex(level[0]);
+}
+
+// The header holds: height (8 bytes), previous hash (32), Merkle root (32), time (8), nonce (8).
+async function blockIsSound(block) {
+  return hex(await sha256(unhex(block.header))) === block.hash
+    && block.header.slice(16, 80) === block.prev
+    && block.header.slice(80, 144) === block.root
+    && (await merkleRoot(block.leaves)) === block.root;
+}
+
+async function showChain() {
+  const blocks = await get("/api/blocks");
+  main.replaceChildren(
+    el("h1", { textContent: "⛓ The llunchat chain" }),
+    el("p", { className: "dim", textContent: "Each block holds fingerprints of messages, mixed with decoys. No text, names or counts are here." }),
+    el("ol", { className: "chain", reversed: true }, ...blocks.map((block) => el("li", {},
+      el("a", { href: `/block/${block.height}`, textContent: `Block #${block.height}` }), ` · ${when(block)}`,
+      el("div", { className: "hash dim", textContent: block.hash }),
+    ))),
+  );
+  if (!blocks.length) main.append(el("p", { textContent: "The first block is still being mined." }));
+}
+
+async function showBlock(height) {
+  const block = await get(`/api/block/${height}`);
+  const [leaf, salt, media] = location.hash.slice(1).split(".");
+  const position = block.leaves.indexOf(leaf);
+  const sound = await blockIsSound(block);
+  const nodes = Object.keys(block.signatures).length;
+  main.replaceChildren(
+    el("a", { href: "/", textContent: "← All blocks" }),
+    el("h1", { textContent: `⛓ Block #${block.height}` }),
+    el("p", { className: "hash", textContent: block.hash }),
+    el("p", { className: sound ? "ok" : "bad", textContent: sound ? "✓ Your browser recomputed this block and it adds up." : "✗ This block does not add up." }),
+    el("p", { textContent: `${when(block)} · mined in ${(block.nonce + 1).toLocaleString()} tries · signed by ${nodes} of 3 key nodes` }),
+    el("p", { textContent: block.cover?.bitcoin
+      ? `₿ Locked in by Bitcoin block ${block.cover.bitcoin.toLocaleString()}, through block #${block.cover.height}.`
+      : "₿ Waiting for Bitcoin. This usually takes a few hours." }),
+  );
+  if (block.cover) {
+    const file = `/api/block/${block.cover.height}.header`;
+    main.append(el("p", { className: "dim" }, "Check it without trusting us: download the ",
+      el("a", { href: file, download: `block-${block.cover.height}.header`, textContent: "header" }), " and its ",
+      el("a", { href: `${file}.ots`, download: `block-${block.cover.height}.header.ots`, textContent: "proof" }),
+      ", then run ", el("code", { textContent: `ots verify block-${block.cover.height}.header.ots` }), "."));
+  }
+  main.append(
+    el("h2", { textContent: position < 0 ? "Fingerprints" : `Your message is at position ${position + 1} of ${block.leaves.length}` }),
+    el("ol", { className: "leaves" }, ...block.leaves.map((l, i) => el("li", { className: i === position ? "you" : "", title: l, textContent: i === position ? `📍 ${i + 1}` : l.slice(0, 6) }))),
+  );
+  if (position >= 0 && salt && media) {
+    const text = el("textarea", { id: "text", rows: 4 });
+    const verdict = el("p", {});
+    verdict.setAttribute("role", "status");
+    main.append(
+      el("h2", { textContent: "Is it exactly as sent?" }),
+      el("label", { htmlFor: "text", textContent: "Paste the message (or the caption; leave empty if there is none). It stays in your browser." }),
+      text,
+      el("button", { textContent: "Check", onclick: async () => {
+        const same = hex(await sha256(Uint8Array.of(0), unhex(salt), unhex(media), text.value)) === leaf;
+        verdict.className = same ? "ok" : "bad";
+        verdict.textContent = same ? "✓ This is the text that was recorded." : "✗ This is not the text that was recorded. Check for missing spaces or lines.";
+      } }),
+      verdict,
+    );
+  }
+}
+
+const match = location.pathname.match(/^\/block\/(\d+)$/);
+const show = () => (match ? showBlock(match[1]) : showChain())
+  .catch((error) => main.replaceChildren(el("p", { textContent: error.message })));
+addEventListener("hashchange", show);
+show();
+</script>
+</html>

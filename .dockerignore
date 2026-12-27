@@ -1,3 +1,5 @@
 *
-!llunchat.py
+!*.py
+!explorer.html
 !requirements.txt
+test_*.py

@@ -1,0 +1,36 @@
+# Everything on one machine, for trying it out. The key nodes only protect anything when they run
+# on different machines, ideally with different owners.
+# .env needs BOT_TOKEN and CLUSTER_KEY (openssl rand -hex 32).
+x-node: &node
+  build: .
+  image: llunchat
+  command: python keynode.py
+  restart: unless-stopped
+
+services:
+  bot:
+    build: .
+    image: llunchat
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?}
+      CLUSTER_KEY: ${CLUSTER_KEY:?}
+      KEY_NODES: http://node1:9000,http://node2:9000,http://node3:9000
+      EXPLORER_URL: ${EXPLORER_URL:-}
+      BLOCK_SECONDS: ${BLOCK_SECONDS:-600}
+    ports: ["127.0.0.1:8080:8080"]
+    volumes: ["bot:/data"]
+  node1:
+    <<: *node
+    environment: { NODE_INDEX: 1, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    volumes: ["node1:/data"]
+  node2:
+    <<: *node
+    environment: { NODE_INDEX: 2, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    volumes: ["node2:/data"]
+  node3:
+    <<: *node
+    environment: { NODE_INDEX: 3, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    volumes: ["node3:/data"]
+
+volumes: { bot: , node1: , node2: , node3: }
