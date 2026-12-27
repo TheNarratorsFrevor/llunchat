@@ -63,7 +63,7 @@ async function showChain() {
   const blocks = await get("/api/blocks");
   main.replaceChildren(
     el("h1", { textContent: "⛓ The llunchat chain" }),
-    el("p", { className: "dim", textContent: "Each block holds fingerprints of messages, mixed with decoys. No text, names or counts are here." }),
+    el("p", { className: "dim", textContent: "Each block holds fingerprints of messages, mixed with decoys. No text or names are here. A bigger block means a busier moment." }),
     el("ol", { className: "chain", reversed: true }, ...blocks.map((block) => el("li", {},
       el("a", { href: `/block/${block.height}`, textContent: `Block #${block.height}` }), ` · ${when(block)}`,
       el("div", { className: "hash dim", textContent: block.hash }),
@@ -104,7 +104,7 @@ async function showBlock(height) {
     const verdict = el("p", {});
     verdict.setAttribute("role", "status");
     main.append(
-      el("h2", { textContent: "Is it exactly as sent?" }),
+      el("h2", { textContent: "Is the text exactly as sent?" }),
       el("label", { htmlFor: "text", textContent: "Paste the message (or the caption; leave empty if there is none). It stays in your browser." }),
       text,
       el("button", { textContent: "Check", onclick: async () => {
@@ -114,6 +114,7 @@ async function showBlock(height) {
       } }),
       verdict,
     );
+    if (/[^0]/.test(media)) main.append(el("p", { textContent: "This message had an attachment, which this page can't check." }));
   }
 }
 

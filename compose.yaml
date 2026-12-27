@@ -1,6 +1,6 @@
 # Everything on one machine, for trying it out. The key nodes only protect anything when they run
 # on different machines, ideally with different owners.
-# .env needs BOT_TOKEN and CLUSTER_KEY (openssl rand -hex 32).
+# .env needs BOT_TOKEN and NODE_KEY_1 to NODE_KEY_3 (each from: openssl rand -hex 32).
 x-node: &node
   build: .
   image: llunchat
@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?}
-      CLUSTER_KEY: ${CLUSTER_KEY:?}
+      NODE_KEYS: ${NODE_KEY_1:?},${NODE_KEY_2:?},${NODE_KEY_3:?}
       KEY_NODES: http://node1:9000,http://node2:9000,http://node3:9000
       EXPLORER_URL: ${EXPLORER_URL:-}
       BLOCK_SECONDS: ${BLOCK_SECONDS:-600}
@@ -22,15 +22,15 @@ services:
     volumes: ["bot:/data"]
   node1:
     <<: *node
-    environment: { NODE_INDEX: 1, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    environment: { NODE_INDEX: 1, NODE_KEY: "${NODE_KEY_1:?}" }
     volumes: ["node1:/data"]
   node2:
     <<: *node
-    environment: { NODE_INDEX: 2, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    environment: { NODE_INDEX: 2, NODE_KEY: "${NODE_KEY_2:?}" }
     volumes: ["node2:/data"]
   node3:
     <<: *node
-    environment: { NODE_INDEX: 3, CLUSTER_KEY: "${CLUSTER_KEY:?}" }
+    environment: { NODE_INDEX: 3, NODE_KEY: "${NODE_KEY_3:?}" }
     volumes: ["node3:/data"]
 
 volumes: { bot: , node1: , node2: , node3: }

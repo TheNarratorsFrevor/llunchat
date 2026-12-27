@@ -1,3 +1,4 @@
+import hashlib
 import re
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import llunchat
 from test_cluster import LocalCluster
 
 OWNER, ANON, STRANGER = 111111111, 222222222, 333333333
+CHANNEL = -1001234567890
 PEPPER = b"p" * 32
 
 
@@ -24,7 +26,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name, "test.db")
         self.cluster = LocalCluster(folder.name)
-        self.ledger = llunchat.Ledger(self.path, self.cluster)
+        self.ledger = llunchat.Ledger(self.path, self.cluster, PEPPER)
         self.addCleanup(self.ledger.close)
         self.db = self.ledger.db
         self.bot = AsyncMock(username="llunchat_bot")
@@ -122,6 +124,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         reply = await self.send(OWNER, swipe=msg)
         self.assertEqual(reply.copy.call_args.args[0], ANON)
 
+    async def test_swipe_on_an_expired_message_goes_to_nobody(self):
+        msg = await self.first_message()
+        self.db.execute("DELETE FROM buttons")
+        await self.start(OWNER, await self.link(STRANGER))
+        reply = await self.send(OWNER, swipe=msg)
+        reply.copy.assert_not_called()
+        self.assertIn("too old", reply.reply_text.call_args.args[0])
+
     async def test_reaction(self):
         msg = await self.first_message()
         await self.press(OWNER, self.buttons(msg.copy.call_args)["react1"])
@@ -147,6 +157,76 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         blocked = await self.press(OWNER, buttons["react0"])
         self.assertEqual(stopped.answer.call_args, blocked.answer.call_args)
         self.assertEqual(self.bot.set_message_reaction.await_count, 1)
+
+    def admins(self, *users):
+        async def member(channel, user):
+            if user in users:
+                return NS(status="administrator", can_post_messages=True)
+            return NS(status="left")
+
+        self.bot.get_chat_member.side_effect = member
+
+    async def channel(self, user, *args):
+        msg = AsyncMock()
+        await llunchat.channel_command(
+            NS(message=msg, effective_user=NS(id=user)), self.context(*args)
+        )
+        return msg.reply_text.call_args.args[0]
+
+    async def post(self, user, data, **content):
+        fields = dict.fromkeys(
+            "text caption photo video animation audio document voice entities".split()
+        )
+        message = AsyncMock(**(fields | content))
+        query = AsyncMock(data=data, from_user=NS(id=user), message=message)
+        await llunchat.on_button(NS(callback_query=query), self.context())
+        return query
+
+    async def test_post_to_channel(self):
+        self.bot.id = 999
+        self.bot.get_chat.return_value = NS(id=CHANNEL, type="channel", title="Mine")
+        msg = await self.first_message()
+        button = self.buttons(msg.copy.call_args)["post"]
+        label = f"This message is sent by {llunchat.tag(await llunchat.thread_id(self.data, OWNER, ANON))}"
+
+        query = await self.post(OWNER, button, text="hi")
+        self.assertIn("/channel", query.answer.call_args.args[0])
+
+        self.admins(999)  # the bot is an admin there, this user is not
+        self.assertIn("Can't use", await self.channel(OWNER, "@mine"))
+        self.admins(999, OWNER)
+        self.assertIn("Connected", await self.channel(OWNER, "@mine"))
+        self.assertNotIn(CHANNEL.to_bytes(8, "big", signed=True), self.path.read_bytes())
+
+        query = await self.post(OWNER, button, text="hi")
+        self.assertEqual(self.bot.send_message.call_args.args, (CHANNEL, f"hi\n\n{label}"))
+        keyboard = query.edit_message_reply_markup.call_args.args[0]
+        self.assertNotIn("post", self.buttons(NS(kwargs={"reply_markup": keyboard})))
+
+        query = await self.post(OWNER, button, caption="look", photo=["photo"])
+        self.assertEqual(query.message.copy.call_args.kwargs["caption"], f"look\n\n{label}")
+
+        for content in ({"sticker": "s"}, {"text": "x" * 4096}):
+            query = await self.post(OWNER, button, **content)
+            query.message.copy.assert_awaited_once_with(CHANNEL)
+            self.assertEqual(self.bot.send_message.call_args.args, (CHANNEL, label))
+
+        self.bot.send_message.reset_mock()
+        self.admins(999)  # no longer an admin
+        query = await self.post(OWNER, button, text="hi")
+        self.assertIn("Not posted", query.answer.call_args.args[0])
+        self.admins(999, OWNER)
+        await self.channel(OWNER, "off")
+        await self.post(OWNER, button, text="hi")
+        self.bot.send_message.assert_not_called()
+
+    async def test_only_the_owner_can_post(self):
+        msg = await self.first_message()
+        await self.press(OWNER, self.buttons(msg.copy.call_args)["reply"])
+        buttons = self.buttons((await self.send(OWNER)).copy.call_args)
+        self.assertNotIn("post", buttons)
+        await self.press(ANON, buttons["reply"].replace("reply", "post"))
+        self.bot.send_message.assert_not_called()
 
     async def test_forged_and_expired_buttons_are_rejected(self):
         msg = await self.first_message()
@@ -202,36 +282,115 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         msg.reply_text.assert_awaited_once_with(llunchat.UNDELIVERED)
         self.assertEqual(self.ledger.digest, before)
 
-    async def test_reveal_needs_both_sides(self):
-        self.bot.get_chat.side_effect = person
+    async def ask(self, user, key):
+        """Open the reveal dialog. Returns its key."""
+        query = await self.press(user, f"reveal:{key}")
+        return self.buttons(query.message.reply_text.call_args)["yes"].partition(":")[2]
+
+    def requests(self):
+        return self.db.execute("SELECT count(*) FROM reveals").fetchone()[0]
+
+    async def both_keys(self):
         msg = await self.first_message()
         owner = self.buttons(msg.copy.call_args)["reveal"].partition(":")[2]
         await self.press(OWNER, f"reply:{owner}")
         answer = await self.send(OWNER)
-        anon = self.buttons(answer.copy.call_args)["reveal"].partition(":")[2]
+        return owner, self.buttons(answer.copy.call_args)["reveal"].partition(":")[2]
 
-        await self.press(OWNER, f"reveal:{owner}")
-        self.assertEqual(self.db.execute("SELECT count(*) FROM reveals").fetchone()[0], 0)
-        await self.press(OWNER, f"yes:{owner}")
-        await self.press(OWNER, f"unreveal:{owner}")
-        alone = await self.press(ANON, f"yes:{anon}")
+    async def test_reveal_needs_both_sides(self):
+        self.bot.get_chat.side_effect = person
+        owner, anon = await self.both_keys()
+        owner_dialog, anon_dialog = await self.ask(OWNER, owner), await self.ask(ANON, anon)
+        self.assertEqual(self.requests(), 0)
+        await self.press(OWNER, f"yes:{owner_dialog}")
+        await self.press(OWNER, f"unreveal:{owner_dialog}")
+        alone = await self.press(ANON, f"yes:{anon_dialog}")
         self.assertIn("Noted", alone.edit_message_text.call_args.args[0])
         self.bot.send_message.assert_not_called()
 
-        both = await self.press(OWNER, f"yes:{owner}")
-        self.assertIn(f"Name of {ANON}", both.edit_message_text.call_args.args[0])
+        both = await self.press(OWNER, f"yes:{owner_dialog}")
+        self.assertIn(f"Name of {ANON}", both.message.reply_text.call_args.args[0])
         self.assertEqual(self.bot.send_message.call_args.args[0], ANON)
         self.assertIn(f"Name of {OWNER}", self.bot.send_message.call_args.args[1])
+        self.assertEqual(self.requests(), 0)
+
+        again = await self.press(OWNER, f"yes:{owner_dialog}")  # a double tap
+        again.edit_message_text.assert_not_called()
+        self.assertEqual(self.requests(), 0)
+
+    async def test_reveal_request_expires_with_its_undo_button(self):
+        self.bot.get_chat.side_effect = person
+        owner, anon = await self.both_keys()
+        await self.press(ANON, f"yes:{await self.ask(ANON, anon)}")
+        row = self.db.execute("SELECT * FROM reveals").fetchone()
+        old = (*row[:2], "2000-01-01")
+        await self.ledger.change(add=[("reveals", old)], remove=[("reveals", row)])
+        await self.press(OWNER, f"yes:{await self.ask(OWNER, owner)}")
+        self.bot.send_message.assert_not_called()
+        await llunchat.housekeeping(self.data)
+        self.assertFalse(self.ledger.has("reveals", old))
 
     async def test_block_withdraws_consent_and_stops_reveals(self):
-        msg = await self.first_message()
-        key = self.buttons(msg.copy.call_args)["reveal"].partition(":")[2]
-        await self.press(OWNER, f"yes:{key}")
-        await self.press(OWNER, f"block:{key}")
-        self.assertEqual(self.db.execute("SELECT count(*) FROM reveals").fetchone()[0], 0)
-        blocked = await self.press(OWNER, f"yes:{key}")
+        owner, _ = await self.both_keys()
+        dialog = await self.ask(OWNER, owner)
+        await self.press(OWNER, f"yes:{dialog}")
+        self.assertEqual(self.requests(), 1)
+        await self.press(OWNER, f"block:{owner}")
+        self.assertEqual(self.requests(), 0)
+        blocked = await self.press(OWNER, f"yes:{dialog}")
         self.assertIn("Noted", blocked.edit_message_text.call_args.args[0])
-        self.assertEqual(self.db.execute("SELECT count(*) FROM reveals").fetchone()[0], 0)
+        self.assertEqual(self.requests(), 0)
+
+    async def test_blocks_and_channels_survive_the_upgrade(self):
+        def before(*parts):
+            raw = ":".join(map(str, parts)).encode()
+            return hashlib.scrypt(raw, salt=PEPPER, n=2**17, r=8, p=1, maxmem=2**28, dklen=16)
+
+        thread = before("thread", OWNER, ANON)[:5].hex().upper()
+        row = llunchat.channel_row(before("channel", OWNER).hex(), CHANNEL)
+        await self.ledger.change(add=[("blocks", (thread, 1)), ("channels", row)])
+        (await self.first_message()).copy.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM blocks").fetchone()[0], 0)
+        self.assertEqual(await llunchat.get_channel(self.data, OWNER), CHANNEL)
+        await llunchat.set_channel(self.data, OWNER, None)
+        self.assertIsNone(await llunchat.get_channel(self.data, OWNER))
+
+    async def test_restored_backup_keeps_ids_and_signatures(self):
+        await self.first_message()
+        await llunchat.seal_block(self.data)
+        thread = await llunchat.thread_id(self.data, OWNER, ANON)
+        backup = self.path.read_bytes()
+        for _ in range(3):
+            await self.send(ANON)
+            await llunchat.seal_block(self.data)
+        self.path.write_bytes(backup)
+
+        data = self.data | {"hashes": {}}
+        data["ledger"] = llunchat.Ledger(self.path, self.cluster, PEPPER)
+        self.addCleanup(data["ledger"].close)
+        with self.assertRaises(llunchat.Tampered):
+            await llunchat.begin(data)
+        await llunchat.begin(data, accept=True)
+        self.assertEqual(thread, await llunchat.thread_id(data, OWNER, ANON))
+        await llunchat.seal_block(data)
+        height, signatures = data["ledger"].db.execute(
+            "SELECT height, signatures FROM proofs ORDER BY height DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual((height, len(llunchat.json.loads(signatures))), (5, 3))
+
+    async def test_lost_signature_is_collected_later(self):
+        await llunchat.seal_block(self.data)
+        self.db.execute("DELETE FROM proofs")  # stopped before saving them
+        await llunchat.seal_block(self.data)
+        rows = self.db.execute("SELECT signatures FROM proofs ORDER BY height").fetchall()
+        self.assertEqual([len(llunchat.json.loads(s)) for (s,) in rows], [3, 3])
+
+    async def test_refusing_to_start_says_why(self):
+        app = NS(bot_data={"ledger": None})
+        with mock.patch("llunchat.begin", side_effect=llunchat.Tampered("edited")):
+            with self.assertRaises(SystemExit):
+                await llunchat.on_start(app)
+        self.assertIn("edited", app.bot_data["stopped"])
 
     async def test_buttons_die_with_their_day_key(self):
         msg = await self.first_message()

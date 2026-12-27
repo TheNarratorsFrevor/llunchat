@@ -66,7 +66,7 @@ def merkle_root(leaves):
 
 
 def pad(leaves):
-    """Add decoys and shuffle, so a block shows neither how many messages it has nor their order."""
+    """Add decoys and shuffle. A block then shows only roughly how many messages it has."""
     size = MIN_LEAVES
     while size < len(leaves):
         size *= 2

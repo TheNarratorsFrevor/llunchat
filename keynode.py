@@ -1,6 +1,7 @@
 """One of three key nodes. No node, and no file anywhere, ever holds the whole key.
 
-Env: NODE_INDEX (1-3), CLUSTER_KEY (64 hex digits, shared with the bot), NODE_PATH, PORT.
+Env: NODE_INDEX (1-3), NODE_KEY (64 hex digits, shared only with the bot), NODE_PATH, PORT.
+Each node has its own NODE_KEY, so that one node cannot pose as the bot to another.
 """
 
 import datetime
@@ -10,7 +11,7 @@ import json
 import os
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 from nacl.exceptions import CryptoError
 from nacl.public import Box, PrivateKey, PublicKey
@@ -19,6 +20,7 @@ from nacl.signing import SigningKey
 
 import chain
 import oprf
+import web
 
 RETENTION_DAYS = 90
 RATE, BURST = 2, 200  # evaluations per second: trying every Telegram id would take a century
@@ -40,9 +42,9 @@ def today():
 
 
 class Node:
-    def __init__(self, index, path, cluster_key):
+    def __init__(self, index, path, key):
         self.index, self.path = index, path
-        self.wire = SecretBox(cluster_key)
+        self.wire = SecretBox(key)
         self.lock = threading.Lock()
         self.tokens, self.refilled = BURST, time.monotonic()
         try:
@@ -52,10 +54,8 @@ class Node:
             self.state = {
                 "box": bytes(PrivateKey.generate()).hex(),
                 "sign": bytes(SigningKey.generate()).hex(),
-                "peers": None,
-                "group": None,
-                "epoch": 0,
-                "shares": {},
+                "key": None,
+                "unconfirmed": None,
                 "days": {},
                 "ledger": None,
                 "block": None,
@@ -100,52 +100,38 @@ class Node:
         return {
             "box": bytes(self.box.public_key).hex(),
             "sign": bytes(self.sign.verify_key).hex(),
-            "epoch": self.state["epoch"],
+            "public": self.state["key"] and self.state["key"]["public"],
             "ledger": self.state["ledger"],
+            "block": self.state["block"],
+            "days": list(self.state["days"]),
         }
 
-    # Key generation (epoch 1): every node deals a random line, and the key is the sum of where
-    # they start. Later epochs: two nodes deal lines that start at their part of the key, which
-    # gives everyone a new share of the same key. A node restored from an old backup rejoins then.
+    # Key generation, once: every node deals a random line to the others. The key is the sum of
+    # where the lines start, and a node's share is the sum of their values at its index.
 
-    def deal(self, epoch, peers, dealers):
-        require(epoch == self.state["epoch"] + 1, "wrong epoch")
-        peers = self.state["peers"] or peers
-        if epoch == 1:
-            start = oprf.random_scalar()
-        else:
-            require(len(set(dealers)) == oprf.THRESHOLD and self.index in dealers, "wrong dealers")
-            require(set(dealers) <= set(oprf.NODES), "wrong dealers")
-            share = self.state["shares"][str(epoch - 1)]["share"]
-            start = share * oprf.weights(dealers)[self.index] % oprf.L
-        slope = oprf.random_scalar()
+    def deal(self, peers):
+        require(not self.state["key"], "already has a key")
+        start, slope = oprf.random_scalar(), oprf.random_scalar()
         commits = [oprf.base(start).hex(), oprf.base(slope).hex()]
         return {
             str(j): Box(self.box, PublicKey(bytes.fromhex(peers[str(j)])))
             .encrypt(
                 json.dumps(
-                    {
-                        "to": j,
-                        "epoch": epoch,
-                        "commits": commits,
-                        "share": (start + slope * j) % oprf.L,
-                    }
+                    {"to": j, "commits": commits, "share": (start + slope * j) % oprf.L}
                 ).encode()
             )
             .hex()
             for j in oprf.NODES
         }
 
-    def finish(self, epoch, peers, deals):
-        require(epoch > self.state["epoch"], "wrong epoch")
-        group, peers = self.state["group"], self.state["peers"] or peers
-        require(group or (epoch == 1 and len(deals) == len(oprf.NODES)), "no key yet")
+    def finish(self, peers, deals):
+        require(not self.state["key"], "already has a key")
         require(peers[str(self.index)] == bytes(self.box.public_key).hex(), "wrong peers")
         share, starts, slopes = 0, [], []
-        for dealer, sealed in deals.items():
+        for dealer in map(str, oprf.NODES):
             box = Box(self.box, PublicKey(bytes.fromhex(peers[dealer])))
-            deal = json.loads(box.decrypt(bytes.fromhex(sealed)))
-            require(deal["epoch"] == epoch and deal["to"] == self.index, "misdirected deal")
+            deal = json.loads(box.decrypt(bytes.fromhex(deals[dealer])))
+            require(deal["to"] == self.index, "misdirected deal")
             start, slope = map(bytes.fromhex, deal["commits"])
             require(oprf.is_point(start) and oprf.is_point(slope), "bad deal")
             expected = oprf.add(start, oprf.mul(self.index, slope))
@@ -154,49 +140,44 @@ class Node:
             starts.append(start)
             slopes.append(slope)
         start, slope = functools.reduce(oprf.add, starts), functools.reduce(oprf.add, slopes)
-        require(not group or start.hex() == group, "this would change the key")
         keys = {str(j): oprf.add(start, oprf.mul(j, slope)).hex() for j in oprf.NODES}
-        self.state["shares"][str(epoch)] = {
+        self.state["unconfirmed"] = {
             "share": share,
-            "keys": keys,
-            "peers": peers,
-            "group": start.hex(),
+            "public": {"group": start.hex(), "keys": keys},
         }
         self.save()
-        return {"keys": keys, "group": start.hex()}
+        return self.state["unconfirmed"]["public"]
 
-    def commit(self, epoch):
-        """Switch to a finished epoch and forget the older share."""
-        if epoch != self.state["epoch"]:
-            require(epoch > self.state["epoch"], "wrong epoch")
-            require(str(epoch) in self.state["shares"], "epoch not finished")
-            current = self.state["shares"][str(epoch)]
-            self.state.update(
-                epoch=epoch,
-                peers=current["peers"],
-                group=current["group"],
-                shares={str(epoch): current},
-            )
+    def commit(self, public):
+        """Keep the share made with these public keys. From then on it never changes."""
+        if self.state["key"]:
+            require(self.state["key"]["public"] == public, "has another key")
+        else:
+            made = self.state["unconfirmed"]
+            require(made and made["public"] == public, "never finished this key")
+            self.state.update(key=made, unconfirmed=None)
             self.save()
         return {}
 
-    def evaluate(self, epoch, point):
+    def evaluate(self, point):
         point = bytes.fromhex(point)
-        require(str(epoch) in self.state["shares"], "wrong epoch")
+        require(self.state["key"], "no key yet")
         require(oprf.is_point(point), "bad point")
         now = time.monotonic()
         self.tokens = min(BURST, self.tokens + (now - self.refilled) * RATE)
         self.refilled = now
         require(self.tokens >= 1, "too many requests")
         self.tokens -= 1
-        result, c, s = oprf.prove(self.state["shares"][str(epoch)]["share"], point)
+        result, c, s = oprf.prove(self.state["key"]["share"], point)
         return {"result": result.hex(), "c": c, "s": s}
 
     # Day keys: routing data becomes unreadable everywhere once these are deleted.
 
     def put_day(self, day, share, check):
         age = (today() - datetime.date.fromisoformat(day)).days
-        require(abs(age) <= 1, "day is over")
+        require(-1 <= age <= RETENTION_DAYS, "day is over")
+        # A new day's key may need a second try. After that, only gaps can be filled.
+        require(abs(age) <= 1 or day not in self.state["days"], "already has this day")
         self.state["days"][day] = {"share": share, "check": check}
         self.save()
         return {}
@@ -267,7 +248,7 @@ def serve(node, port):
         def log_message(self, *args):
             pass
 
-    return ThreadingHTTPServer(("", port), Handler)
+    return web.Server(("", port), Handler)
 
 
 if __name__ == "__main__":
@@ -278,6 +259,6 @@ if __name__ == "__main__":
     node = Node(
         index,
         os.environ.get("NODE_PATH", f"node{index}.key"),
-        bytes.fromhex(os.environ["CLUSTER_KEY"]),
+        bytes.fromhex(os.environ["NODE_KEY"]),
     )
     serve(node, int(os.environ.get("PORT", 9000))).serve_forever()

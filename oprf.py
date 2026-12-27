@@ -53,19 +53,19 @@ def split(secret):
     return {i: (secret + slope * i) % L for i in NODES}
 
 
-def weights(ids):
-    """What to multiply each share by so that they add up to f(0)."""
+def weights(ids, at=0):
+    """What to multiply each share by so that they add up to f(at)."""
     out = {}
     for i in ids:
         out[i] = 1
         for j in ids:
             if j != i:
-                out[i] = out[i] * j * pow(j - i, -1, L) % L
+                out[i] = out[i] * (j - at) * pow(j - i, -1, L) % L
     return out
 
 
-def join(shares):
-    return sum(w * shares[i] for i, w in weights(shares).items()) % L
+def join(shares, at=0):
+    return sum(w * shares[i] for i, w in weights(shares, at).items()) % L
 
 
 def join_points(points):
@@ -89,6 +89,8 @@ def prove(share, point):
 
 
 def verify(key, point, result, c, s):
+    if type(c) is not int or type(s) is not int:
+        return False
     if not (0 < c < L and 0 < s < L and is_point(result)):
         return False
     commit_base = sub(base(s), mul(c, key))

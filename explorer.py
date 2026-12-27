@@ -5,10 +5,11 @@ import json
 import re
 import sqlite3
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import chain
+import web
 
 PAGE = Path(__file__).with_name("explorer.html").read_text()
 ROWS = 50
@@ -91,6 +92,6 @@ def serve(db_path, port):
         def log_message(self, *args):  # no record of who looked at which block
             pass
 
-    server = ThreadingHTTPServer(("", port), Handler)
+    server = web.Server(("", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
