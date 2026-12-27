@@ -99,6 +99,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         reply = await self.send(OWNER, swipe=msg)
         self.assertEqual(reply.copy.call_args.args[0], ANON)
 
+    async def test_swipe_on_an_expired_message_goes_to_nobody(self):
+        msg = await self.first_message()
+        self.db.execute("DELETE FROM routes")
+        await self.start(OWNER, self.link(STRANGER))
+        reply = await self.send(OWNER, swipe=msg)
+        reply.copy.assert_not_called()
+        self.assertIn("too old", reply.reply_text.call_args.args[0])
+
     async def test_reaction(self):
         msg = await self.first_message()
         await self.press(OWNER, self.buttons(msg.copy.call_args)["react1"])

@@ -322,11 +322,11 @@ async def on_post(query, context, route, key):
     await query.edit_message_reply_markup(message_keyboard(key, route, posted=True))
 
 
-def swiped_route(db, msg, user_id):
+def swiped_key(msg):
     """Swiping to reply works because our own message comes back with its buttons."""
     markup = msg.reply_to_message and msg.reply_to_message.reply_markup
     data = markup and markup.inline_keyboard[0][0].callback_data
-    return open_route(db, data.partition(":")[2], user_id) if data else None
+    return data.partition(":")[2] if data else None
 
 
 async def on_message(update: Update, context: Context):
@@ -335,7 +335,11 @@ async def on_message(update: Update, context: Context):
     user_id = update.effective_user.id
 
     # Swiping to reply to a delivered message beats whatever chat was pending.
-    route = swiped_route(db, msg, user_id) or pending.get(user_id)
+    key = swiped_key(msg)
+    route = open_route(db, key, user_id) if key else pending.get(user_id)
+    if key and not route:  # never fall back to someone else's chat
+        await msg.reply_text("Not sent: that message is too old to reply to.")
+        return
     if not route:
         await msg.reply_text("Not sent: open someone's link or tap Reply first. /start shows yours.")
         return
