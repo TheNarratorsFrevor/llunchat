@@ -33,9 +33,9 @@ Opening a link needs about 128 MB of free memory for a moment.
 
 ## CI
 
-Woodpecker runs the tests on pushes to `main` and on pull requests. Pushing a version tag such as
-`v1.0.0` also publishes `git.nulliche.dev/narrator/llunchat`, using the secrets
-`forgejo_reg_username` and `forgejo_reg_password`.
+Woodpecker runs the tests on pull requests and on pushes to `main`. Each push to `main` then
+publishes `git.nulliche.dev/narrator/llunchat` as `1.0.<pipeline number>`, `1.0` and `latest`,
+using the secrets `forgejo_reg_username` and `forgejo_reg_password`.
 
 ## Privacy
 

@@ -1,7 +1,7 @@
 when:
   - event: push
     branch: main
-  - event: [pull_request, tag, manual]
+  - event: pull_request
 
 steps:
   - name: test
@@ -10,7 +10,8 @@ steps:
       - pip install --quiet --root-user-action=ignore -r requirements.txt
       - python -m unittest
 
-  # Only version tags (v1.2.3) publish an image, so pull requests never touch the secrets.
+  # Every push to main publishes 1.0.<pipeline number>. For a new major or minor version, edit
+  # "1.0" on both lines. Pull requests never get here, so they never touch the secrets.
   - name: publish
     image: woodpeckerci/plugin-kaniko:2.3.5
     settings:
@@ -20,7 +21,10 @@ steps:
         from_secret: forgejo_reg_username
       password:
         from_secret: forgejo_reg_password
-      auto_tag: true
+      tags:
+        - 1.0.${CI_PIPELINE_NUMBER}
+        - "1.0"
+        - latest
     when:
-      - event: tag
-        ref: refs/tags/v*
+      - event: push
+        branch: main
