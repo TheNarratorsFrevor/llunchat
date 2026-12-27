@@ -2,6 +2,7 @@ import hashlib
 import re
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -131,6 +132,28 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         reply = await self.send(OWNER, swipe=msg)
         reply.copy.assert_not_called()
         self.assertIn("too old", reply.reply_text.call_args.args[0])
+
+    async def color(self, user, reply_to=None):
+        msg = AsyncMock(reply_to_message=reply_to)
+        await llunchat.color(NS(message=msg, effective_user=NS(id=user)), self.context())
+        return msg
+
+    async def test_color_is_the_id(self):
+        self.assertIn("different color", (await self.color(ANON)).reply_text.call_args.args[0])
+        name = llunchat.tag(await llunchat.thread_id(self.data, OWNER, ANON))
+        await self.start(ANON, await self.link(OWNER))
+        shown = (await self.color(ANON)).reply_photo.call_args
+        self.assertIn(f"you are {name}", shown.kwargs["caption"])
+        png = shown.args[0]
+        length = int.from_bytes(png[33:37], "big")  # after the signature and the header chunk
+        pixels = zlib.decompress(png[41 : 41 + length])
+        self.assertEqual(pixels, (b"\0" + bytes.fromhex(name[1:]) * 256) * 256)
+
+        msg = await self.send(ANON)  # /color did not close the chat
+        msg.copy.assert_awaited_once()
+        delivered = NS(reply_markup=msg.copy.call_args.kwargs["reply_markup"])
+        shown = (await self.color(OWNER, delivered)).reply_photo.call_args
+        self.assertIn(f"They are {name}", shown.kwargs["caption"])
 
     async def test_reaction(self):
         msg = await self.first_message()

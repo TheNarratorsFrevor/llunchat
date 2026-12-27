@@ -12,6 +12,7 @@ import struct
 import sys
 import time
 import traceback
+import zlib
 from typing import NamedTuple
 from urllib.parse import quote
 
@@ -464,6 +465,38 @@ def chain_end(data):
     return end
 
 
+def swatch(rgb, size=256):
+    """A PNG filled with one color."""
+
+    def chunk(kind, body):
+        checksum = zlib.crc32(kind + body)
+        return struct.pack("!I", len(body)) + kind + body + struct.pack("!I", checksum)
+
+    header = struct.pack("!IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8 bits each of red, green, blue
+    pixels = zlib.compress((b"\0" + rgb * size) * size)
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
+
+
+async def color(update: Update, context: Context):
+    """The six digits of an #id are also a color."""
+    data, msg, user_id = context.bot_data, update.message, update.effective_user.id
+    key = swiped_key(msg)
+    route = await open_route(data, key, user_id) if key else data["pending"].get(user_id)
+    if not route:
+        await msg.reply_text(
+            "🎨 You're a different color to everyone you write to. Open someone's link and send"
+            " /color, or swipe to reply to one of your chats here with /color."
+        )
+        return
+    name = tag(route.thread)
+    await msg.reply_photo(
+        swatch(bytes.fromhex(name[1:])),
+        caption=f"🎨 They are {name}." if route.owner else f"🎨 To them, you are {name}.",
+    )
+
+
 async def on_message(update: Update, context: Context):
     data = context.bot_data
     ledger, pending = data["ledger"], data["pending"]
@@ -888,6 +921,7 @@ def main():
     private = filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("start", start, private))
     app.add_handler(CommandHandler("privacy", privacy, private))
+    app.add_handler(CommandHandler("color", color, private))
     app.add_handler(CommandHandler("channel", channel_command, private))
     app.add_handler(
         MessageHandler(private & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message)

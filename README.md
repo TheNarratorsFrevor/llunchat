@@ -8,6 +8,9 @@ To share messages, add the bot to your channel as an admin that can post, then s
 `/channel @yourchannel` (or the channel's id). **Post to channel** then posts a message with its
 `#id`, so readers can tell which messages come from the same person. `/channel off` disconnects it.
 
+The six digits of an `#id` are also a color. `/color` shows it for the chat you have open, or for the
+message you reply to.
+
 Every message also gets a place on a small public chain, and both people can choose to reveal
 themselves to each other. `/privacy` tells users what they have to trust.
 
