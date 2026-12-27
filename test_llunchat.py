@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import llunchat
 
 OWNER, ANON, STRANGER = 111111111, 222222222, 333333333
+CHANNEL = -1001234567890
 PEPPER = b"p" * 32
 
 
@@ -123,6 +124,76 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         blocked = await self.press(OWNER, buttons["react0"])
         self.assertEqual(stopped.answer.call_args, blocked.answer.call_args)
         self.assertEqual(self.bot.set_message_reaction.await_count, 1)
+
+    def admins(self, *users):
+        async def member(channel, user):
+            if user in users:
+                return NS(status="administrator", can_post_messages=True)
+            return NS(status="left")
+
+        self.bot.get_chat_member.side_effect = member
+
+    async def channel(self, user, *args):
+        msg = AsyncMock()
+        await llunchat.channel_command(
+            NS(message=msg, effective_user=NS(id=user)), self.context(*args)
+        )
+        return msg.reply_text.call_args.args[0]
+
+    async def post(self, user, data, **content):
+        fields = dict.fromkeys(
+            "text caption photo video animation audio document voice entities".split()
+        )
+        message = AsyncMock(**(fields | content))
+        query = AsyncMock(data=data, from_user=NS(id=user), message=message)
+        await llunchat.on_button(NS(callback_query=query), self.context())
+        return query
+
+    async def test_post_to_channel(self):
+        self.bot.id = 999
+        self.bot.get_chat.return_value = NS(id=CHANNEL, type="channel", title="Mine")
+        msg = await self.first_message()
+        button = self.buttons(msg.copy.call_args)["post"]
+        label = llunchat.tag(llunchat.thread_id(PEPPER, OWNER, ANON))
+
+        query = await self.post(OWNER, button, text="hi")
+        self.assertIn("/channel", query.answer.call_args.args[0])
+
+        self.admins(999)  # the bot is an admin there, this user is not
+        self.assertIn("Can't use", await self.channel(OWNER, "@mine"))
+        self.admins(999, OWNER)
+        self.assertIn("Connected", await self.channel(OWNER, "@mine"))
+        self.assertNotIn(CHANNEL.to_bytes(8, "big", signed=True), self.path.read_bytes())
+
+        query = await self.post(OWNER, button, text="hi")
+        self.assertEqual(self.bot.send_message.call_args.args, (CHANNEL, f"hi\n\n{label}"))
+        keyboard = query.edit_message_reply_markup.call_args.args[0]
+        self.assertNotIn("post", self.buttons(NS(kwargs={"reply_markup": keyboard})))
+
+        query = await self.post(OWNER, button, caption="look", photo=["photo"])
+        self.assertEqual(query.message.copy.call_args.kwargs["caption"], f"look\n\n{label}")
+
+        for content in ({"sticker": "s"}, {"text": "x" * 4096}):
+            query = await self.post(OWNER, button, **content)
+            query.message.copy.assert_awaited_once_with(CHANNEL)
+            self.assertEqual(self.bot.send_message.call_args.args, (CHANNEL, label))
+
+        self.bot.send_message.reset_mock()
+        self.admins(999)  # no longer an admin
+        query = await self.post(OWNER, button, text="hi")
+        self.assertIn("Not posted", query.answer.call_args.args[0])
+        self.admins(999, OWNER)
+        await self.channel(OWNER, "off")
+        await self.post(OWNER, button, text="hi")
+        self.bot.send_message.assert_not_called()
+
+    async def test_only_the_owner_can_post(self):
+        msg = await self.first_message()
+        await self.press(OWNER, self.buttons(msg.copy.call_args)["reply"])
+        buttons = self.buttons((await self.send(OWNER)).copy.call_args)
+        self.assertNotIn("post", buttons)
+        await self.press(ANON, buttons["reply"].replace("reply", "post"))
+        self.bot.send_message.assert_not_called()
 
     async def test_forged_and_expired_buttons_are_rejected(self):
         msg = await self.first_message()

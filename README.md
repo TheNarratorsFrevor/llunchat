@@ -4,6 +4,10 @@ Telegram bot for anonymous messages. `/start` gives you a link; anyone who opens
 message you, and you only see a permanent random-looking id such as `#3FA91C`. Reply,
 react or block with the buttons under each message.
 
+To share messages, add the bot to your channel as an admin that can post, then send it
+`/channel @yourchannel` (or the channel's id). **Post to channel** then posts a message with its
+`#id`, so readers can tell which messages come from the same person. `/channel off` disconnects it.
+
 ## Run
 
 Get a token from [@BotFather](https://t.me/BotFather), then:
@@ -43,6 +47,7 @@ What this code does:
 
 - It stores no Telegram ids, user list or message text. Routing data is encrypted with a key
   that exists only in the button or link, and is deleted after 90 days.
+- Your channel's id is encrypted with a key made from your Telegram id and the key file.
 - `#ids` are a slow keyed hash (scrypt), different for each link owner.
 
 What it cannot do:

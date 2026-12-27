@@ -15,6 +15,7 @@ from urllib.parse import quote
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telegram import InlineKeyboardButton as Button
 from telegram import InlineKeyboardMarkup, ReplyParameters, Update
+from telegram.constants import ChatMemberStatus, ChatType, MessageLimit
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
@@ -34,11 +35,13 @@ REACTIONS = ["👍", "❤", "🤣", "😢", "🔥"]
 RETENTION_DAYS = 90
 
 # No table holds a Telegram id or a list of users. `sealed` can only be opened with the key
-# carried by a button or link, and the bot does not keep that key.
+# carried by a button or link, and the bot does not keep that key. A channel's key is worked out
+# from its owner's Telegram id when they use it.
 SCHEMA = """
 PRAGMA secure_delete = ON;
 CREATE TABLE IF NOT EXISTS links (id BLOB PRIMARY KEY, sealed BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS routes (id BLOB PRIMARY KEY, sealed BLOB NOT NULL, day TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS channels (id BLOB PRIMARY KEY, sealed BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS blocks (
     thread TEXT NOT NULL,
     by_owner INTEGER NOT NULL,
@@ -61,6 +64,7 @@ class Route(NamedTuple):
 
 ROUTE = struct.Struct("!qqq10s?")
 LINK = struct.Struct("!q")
+CHANNEL = struct.Struct("!q")
 
 
 def open_db(path):
@@ -125,6 +129,26 @@ def open_link(db, key):
     return row and LINK.unpack(cipher(key).decrypt(NONCE, row[0], None))[0]
 
 
+def channel_key(pepper, user_id):
+    return slow_hash(pepper, "channel", user_id).hex()
+
+
+def set_channel(db, pepper, user_id, channel):
+    """Remember where this user posts messages; None forgets it."""
+    key = channel_key(pepper, user_id)
+    db.execute("DELETE FROM channels WHERE id = ?", (row_id(key),))
+    if channel is not None:
+        nonce = secrets.token_bytes(12)  # random, because a user can change their channel
+        sealed = nonce + cipher(key).encrypt(nonce, CHANNEL.pack(channel), None)
+        db.execute("INSERT INTO channels VALUES (?, ?)", (row_id(key), sealed))
+
+
+def get_channel(db, pepper, user_id):
+    key = channel_key(pepper, user_id)
+    row = db.execute("SELECT sealed FROM channels WHERE id = ?", (row_id(key),)).fetchone()
+    return row and CHANNEL.unpack(cipher(key).decrypt(row[0][:12], row[0][12:], None))[0]
+
+
 def save_route(db, key, route):
     db.execute("DELETE FROM routes WHERE day < date('now', ?)", (f"-{RETENTION_DAYS} days",))
     data = ROUTE.pack(*route._replace(thread=route.thread.encode()))
@@ -147,11 +171,13 @@ def is_blocked(db, thread):
     return db.execute("SELECT 1 FROM blocks WHERE thread = ?", (thread,)).fetchone() is not None
 
 
-def message_keyboard(key, route, blocked=False):
+def message_keyboard(key, route, blocked=False, posted=False):
     if blocked:
         return InlineKeyboardMarkup(
             [[Button(f"✅ Unblock {tag(route.thread)}", callback_data=f"unblock:{key}")]]
         )
+    # Only for the link's owner: the #id names the anonymous side, so it would mislabel a reply.
+    post = [[Button("📢 Post to channel", callback_data=f"post:{key}")]]
     return InlineKeyboardMarkup(
         [
             [Button(f"↩️ Reply · {tag(route.thread)}", callback_data=f"reply:{key}")],
@@ -159,6 +185,7 @@ def message_keyboard(key, route, blocked=False):
                 Button(emoji, callback_data=f"react{i}:{key}")
                 for i, emoji in enumerate(REACTIONS)
             ],
+            *(post if route.owner and not posted else []),
             [Button("🚫 Block", callback_data=f"block:{key}")],
         ]
     )
@@ -187,7 +214,8 @@ async def start(update: Update, context: Context):
             thread = thread_id(pepper, owner_id, user_id)
             pending[user_id] = Route(user_id, owner_id, 0, thread, owner=False)
             await update.message.reply_text(
-                f"✍️ Send your anonymous message now.\n\nThey will only see you as {tag(thread)}."
+                f"✍️ Send your anonymous message now.\n\nThey will only see you as {tag(thread)}, and"
+                " may post your message to their channel under that name."
                 "\n\nWant your own link? Send /start.",
                 reply_markup=CANCEL,
             )
@@ -201,6 +229,96 @@ async def start(update: Update, context: Context):
             [[Button("🔗 Share", url=f"https://t.me/share/url?url={quote(url, safe='')}")]]
         ),
     )
+
+
+CHANNEL_HELP = (
+    "To post messages you receive to your channel:\n\n"
+    "1. Add this bot to the channel as an admin that can post messages.\n"
+    "2. Send /channel @yourchannel, or its id: /channel -1001234567890\n\n"
+    "Then tap 📢 under a message. /channel off disconnects it."
+)
+
+
+async def can_post(bot, channel, user_id):
+    member = await bot.get_chat_member(channel, user_id)
+    return member.status == ChatMemberStatus.OWNER or (
+        member.status == ChatMemberStatus.ADMINISTRATOR and bool(member.can_post_messages)
+    )
+
+
+async def channel_command(update: Update, context: Context):
+    db, pepper = context.bot_data["db"], context.bot_data["pepper"]
+    reply, user_id = update.message.reply_text, update.effective_user.id
+    if not context.args:
+        await reply(CHANNEL_HELP)
+        return
+    wanted = context.args[0]
+    if wanted.lower() == "off":
+        set_channel(db, pepper, user_id, None)
+        await reply("Channel disconnected.")
+        return
+    try:
+        chat = await context.bot.get_chat(wanted)
+        # Without the check on the user, anyone could post to any channel this bot is in.
+        allowed = (
+            chat.type == ChatType.CHANNEL
+            and await can_post(context.bot, chat.id, user_id)
+            and await can_post(context.bot, chat.id, context.bot.id)
+        )
+    except (BadRequest, Forbidden):
+        allowed = False
+    if not allowed:
+        await reply(
+            "Can't use that channel. You and this bot must both be admins that can post there."
+            f"\n\n{CHANNEL_HELP}"
+        )
+        return
+    set_channel(db, pepper, user_id, chat.id)
+    await reply(f"✅ Connected to {chat.title}. Tap 📢 under a message to post it there.")
+
+
+async def post_to_channel(bot, channel, msg, label):
+    """Post a delivered message with its #id, in one post where Telegram allows it."""
+    body = msg.text or msg.caption
+    signed = f"{body}\n\n{label}" if body else label
+    size = len(signed.encode("utf-16-le")) // 2  # how Telegram counts characters
+    if msg.text and size <= MessageLimit.MAX_TEXT_LENGTH:
+        await bot.send_message(
+            channel, signed, entities=msg.entities, link_preview_options=msg.link_preview_options
+        )
+    elif (
+        msg.photo or msg.video or msg.animation or msg.audio or msg.document or msg.voice
+    ) and size <= MessageLimit.CAPTION_LENGTH:
+        await msg.copy(channel, caption=signed, caption_entities=msg.caption_entities)
+    else:  # stickers and the like, or no room left
+        post = await msg.copy(channel)
+        await bot.send_message(
+            channel, label, reply_parameters=ReplyParameters(post.message_id)
+        )
+
+
+async def on_post(query, context, route, key):
+    db, pepper = context.bot_data["db"], context.bot_data["pepper"]
+    channel = get_channel(db, pepper, route.me)
+    if not channel:
+        await query.answer("Connect a channel first: send /channel to see how.", show_alert=True)
+        return
+    if not query.message.is_accessible:
+        await query.answer("This message is too old to post.", show_alert=True)
+        return
+    try:
+        # Checked every time: they may have stopped being an admin.
+        if not await can_post(context.bot, channel, route.me):
+            raise Forbidden("not an admin")
+        await post_to_channel(context.bot, channel, query.message, tag(route.thread))
+    except (BadRequest, Forbidden):
+        await query.answer(
+            "Not posted. You and this bot must both be admins that can post there.",
+            show_alert=True,
+        )
+        return
+    await query.answer("Posted")
+    await query.edit_message_reply_markup(message_keyboard(key, route, posted=True))
 
 
 def swiped_route(db, msg, user_id):
@@ -281,6 +399,8 @@ async def on_button(update: Update, context: Context):
         db.execute("INSERT OR IGNORE INTO blocks VALUES (?, ?)", (route.thread, route.owner))
         await query.answer("Blocked")
         await query.edit_message_reply_markup(message_keyboard(key, route, blocked=True))
+    elif action == "post" and route.owner:
+        await on_post(query, context, route, key)
     elif action in ("reply", "more"):
         pending[user_id] = route
         await query.answer()
@@ -326,6 +446,7 @@ def main():
     app.bot_data["pending"] = {}
     private = filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE
     app.add_handler(CommandHandler("start", start, private))
+    app.add_handler(CommandHandler("channel", channel_command, private))
     app.add_handler(
         MessageHandler(private & ~filters.COMMAND & ~filters.StatusUpdate.ALL, on_message)
     )
