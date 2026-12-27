@@ -347,19 +347,39 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Noted", blocked.edit_message_text.call_args.args[0])
         self.assertEqual(self.requests(), 0)
 
-    async def test_blocks_and_channels_survive_the_upgrade(self):
+    async def test_upgrade_changes_nothing_for_existing_people(self):
         def before(*parts):
             raw = ":".join(map(str, parts)).encode()
             return hashlib.scrypt(raw, salt=PEPPER, n=2**17, r=8, p=1, maxmem=2**28, dklen=16)
 
+        link = llunchat.link_key(before("link", OWNER))
         thread = before("thread", OWNER, ANON)[:5].hex().upper()
-        row = llunchat.channel_row(before("channel", OWNER).hex(), CHANNEL)
-        await self.ledger.change(add=[("blocks", (thread, 1)), ("channels", row)])
-        (await self.first_message()).copy.assert_not_called()
-        self.assertEqual(self.db.execute("SELECT count(*) FROM blocks").fetchone()[0], 0)
+        old = llunchat.OLD_ROUTE.pack(OWNER, ANON, 7, thread.encode(), True)
+
+        def seal(key, raw):
+            return llunchat.cipher(key).encrypt(llunchat.NONCE, raw, None)
+
+        rows = [
+            ("links", (llunchat.row_id(link), seal(link, llunchat.LINK.pack(OWNER)))),
+            ("routes", (llunchat.row_id("button"), seal("button", old), str(llunchat.today()))),
+            ("channels", llunchat.channel_row(before("channel", OWNER).hex(), CHANNEL)),
+            ("blocks", (thread, 1)),
+        ]
+        await self.ledger.change(add=rows)
+        self.assertEqual(await self.link(OWNER), link)
+        self.assertEqual(await llunchat.thread_id(self.data, OWNER, ANON), thread)
         self.assertEqual(await llunchat.get_channel(self.data, OWNER), CHANNEL)
-        await llunchat.set_channel(self.data, OWNER, None)
-        self.assertIsNone(await llunchat.get_channel(self.data, OWNER))
+        (await self.first_message()).copy.assert_not_called()  # still blocked
+        await self.press(OWNER, "unblock:button")
+        query = await self.press(OWNER, "chain:button")
+        self.assertIn("before the chain", query.answer.call_args.args[0])
+        await self.press(OWNER, "reply:button")
+        self.assertEqual((await self.send(OWNER)).copy.call_args.args[0], ANON)
+        stranger = await self.press(STRANGER, "reply:button")
+        stranger.answer.assert_awaited_once_with("This button no longer works.")
+
+        # People who are new get a link that the key file alone can't work out.
+        self.assertNotEqual(await self.link(STRANGER), llunchat.link_key(before("link", STRANGER)))
 
     async def test_restored_backup_keeps_ids_and_signatures(self):
         await self.first_message()

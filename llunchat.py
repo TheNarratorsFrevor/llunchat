@@ -62,6 +62,7 @@ class Route(NamedTuple):
 
 
 ROUTE = struct.Struct("!qqq10s?32s32s32sq")
+OLD_ROUTE = struct.Struct("!qqq10s?")  # before the chain
 LINK = struct.Struct("!q")
 CHANNEL = struct.Struct("!q")
 
@@ -106,28 +107,28 @@ async def slow_hash(data, *parts):
 
 
 async def old_hash(data, *parts):
-    """What slow_hash was before the key node. Only for finding rows saved back then."""
+    """What slow_hash was before the key node. Still used for people who had a link back then."""
     raw = ":".join(map(str, parts)).encode()
     return await cached(data, ("old", *parts), lambda: scrypt(data, raw))
 
 
+def link_key(hashed):
+    return base64.urlsafe_b64encode(hashed).decode().rstrip("=")
+
+
+async def hash_for(data, owner_id):
+    """Links made before the key node stay the same, and so do the #ids that go with them."""
+    old_link = row_id(link_key(await old_hash(data, "link", owner_id)))
+    db = data["ledger"].db
+    if db.execute("SELECT 1 FROM links WHERE id = ?", (old_link,)).fetchone():
+        return old_hash
+    return slow_hash
+
+
 async def thread_id(data, owner_id, anon_id):
     """The permanent public #id: differs per link owner, so owners cannot compare notes."""
-    return (await slow_hash(data, "thread", owner_id, anon_id))[:5].hex().upper()
-
-
-async def move_old_blocks(data, owner_id, anon_id, thread):
-    """Keep blocks from before the key node, which changed every #id."""
-    ledger = data["ledger"]
-    if not ledger.db.execute("SELECT 1 FROM blocks LIMIT 1").fetchone():
-        return
-    old = (await old_hash(data, "thread", owner_id, anon_id))[:5].hex().upper()
-    rows = ledger.db.execute("SELECT thread, by_owner FROM blocks WHERE thread = ?", (old,))
-    rows = rows.fetchall()
-    await ledger.change(
-        add=[("blocked", (thread, by_owner)) for _, by_owner in rows],
-        remove=[("blocks", row) for row in rows],
-    )
+    hashed = await (await hash_for(data, owner_id))(data, "thread", owner_id, anon_id)
+    return hashed[:5].hex().upper()
 
 
 def tag(thread):
@@ -148,7 +149,7 @@ NONCE = bytes(12)  # safe to fix: every key only ever seals one value
 
 async def get_link(data, user_id):
     # Derived rather than looked up, so no user list is needed to show the same link again.
-    key = base64.urlsafe_b64encode(await slow_hash(data, "link", user_id)).decode().rstrip("=")
+    key = link_key(await (await hash_for(data, user_id))(data, "link", user_id))
     row = (row_id(key), cipher(key).encrypt(NONCE, LINK.pack(user_id), None))
     await data["ledger"].change(add=[("links", row)])
     return key
@@ -199,10 +200,21 @@ async def seal_route(data, key, route):
 
 
 async def open_route(data, key, user_id):
-    row = data["ledger"].db.execute(
-        "SELECT sealed, day FROM buttons WHERE id = ?", (row_id(key),)
-    ).fetchone()
-    if not row or row[1] < oldest_day():
+    route = await unseal_route(data, key)
+    # Callback data can be forged, so check the button belongs to this user.
+    return route._replace(thread=route.thread.decode()) if route and route.me == user_id else None
+
+
+async def unseal_route(data, key):
+    db = data["ledger"].db
+    row = db.execute("SELECT sealed, day FROM buttons WHERE id = ?", (row_id(key),)).fetchone()
+    if not row:
+        # shortcut: buttons from before the key node; delete this and `routes` after 90 days
+        row = db.execute("SELECT sealed, day FROM routes WHERE id = ?", (row_id(key),)).fetchone()
+        if not row or row[1] < oldest_day():
+            return None
+        return Route(*OLD_ROUTE.unpack(cipher(key).decrypt(NONCE, row[0], None)))
+    if row[1] < oldest_day():
         return None
     day_key = await data["node"].day_key(row[1])
     if not day_key:
@@ -211,9 +223,7 @@ async def open_route(data, key, user_id):
         raw = cipher(key, day_key).decrypt(NONCE, row[0], None)
     except InvalidTag:  # the key node was restored from a backup and made a new key for that day
         return None
-    route = Route(*ROUTE.unpack(raw))
-    # Callback data can be forged, so check the button belongs to this user.
-    return route._replace(thread=route.thread.decode()) if route.me == user_id else None
+    return Route(*ROUTE.unpack(raw))
 
 
 def oldest_day():
@@ -221,7 +231,7 @@ def oldest_day():
 
 
 def is_blocked(db, thread):
-    return db.execute("SELECT 1 FROM blocked WHERE thread = ?", (thread,)).fetchone() is not None
+    return db.execute("SELECT 1 FROM blocks WHERE thread = ?", (thread,)).fetchone() is not None
 
 
 def message_keyboard(key, route, blocked=False, posted=False):
@@ -269,7 +279,6 @@ async def start(update: Update, context: Context):
             await update.message.reply_text("That's your own link. Share it with others!")
         else:
             thread = await thread_id(data, owner_id, user_id)
-            await move_old_blocks(data, owner_id, user_id, thread)
             pending[user_id] = Route(user_id, owner_id, 0, thread, owner=False)
             await update.message.reply_text(
                 f"✍️ Send your anonymous message now.\n\nThey will only see you as {tag(thread)}, and"
@@ -524,6 +533,9 @@ async def on_message(update: Update, context: Context):
 
 
 async def show_place(data, query, route):
+    if route.leaf == bytes(32):
+        await query.answer("This message is from before the chain existed.", show_alert=True)
+        return
     db = data["ledger"].db
     found = db.execute(
         "SELECT height, header, leaves, signature FROM chain LEFT JOIN proofs USING (height)"
@@ -646,12 +658,12 @@ async def on_button(update: Update, context: Context):
     if not route:
         await query.answer("This button no longer works.")
     elif action == "unblock":
-        await ledger.change(remove=[("blocked", (route.thread, int(route.owner)))])
+        await ledger.change(remove=[("blocks", (route.thread, int(route.owner)))])
         await query.answer("Unblocked")
         await query.edit_message_reply_markup(message_keyboard(key, route))
     elif action == "block":
         await ledger.change(
-            add=[("blocked", (route.thread, int(route.owner)))],
+            add=[("blocks", (route.thread, int(route.owner)))],
             remove=reveal_requests(ledger.db, route.thread),
         )
         await query.answer("Blocked")
@@ -776,9 +788,12 @@ async def housekeeping(data):
     await ledger.audit()
     db, oldest = ledger.db, (oldest_day(),)
     buttons = db.execute("SELECT id, sealed, day FROM buttons WHERE day < ?", oldest).fetchall()
+    routes = db.execute("SELECT id, sealed, day FROM routes WHERE day < ?", oldest).fetchall()
     reveals = db.execute("SELECT thread, by_owner, day FROM reveals WHERE day < ?", oldest)
     await ledger.change(
-        remove=[("buttons", row) for row in buttons] + [("reveals", row) for row in reveals]
+        remove=[("buttons", row) for row in buttons]
+        + [("routes", row) for row in routes]
+        + [("reveals", row) for row in reveals]
     )
 
 

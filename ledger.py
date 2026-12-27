@@ -18,17 +18,11 @@ import oprf
 # from its owner's Telegram id when they use it.
 SCHEMA = """
 PRAGMA secure_delete = ON;
-DROP TABLE IF EXISTS routes;  -- buttons from before day keys; nothing can open them now
 CREATE TABLE IF NOT EXISTS links (id BLOB PRIMARY KEY, sealed BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS routes (id BLOB PRIMARY KEY, sealed BLOB NOT NULL, day TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS buttons (id BLOB PRIMARY KEY, sealed BLOB NOT NULL, day TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channels (id BLOB PRIMARY KEY, sealed BLOB NOT NULL);
--- Blocks from before the key node, under the old #ids. They move to `blocked` when next needed.
 CREATE TABLE IF NOT EXISTS blocks (
-    thread TEXT NOT NULL,
-    by_owner INTEGER NOT NULL,
-    PRIMARY KEY (thread, by_owner)
-);
-CREATE TABLE IF NOT EXISTS blocked (
     thread TEXT NOT NULL,
     by_owner INTEGER NOT NULL,
     PRIMARY KEY (thread, by_owner)
@@ -53,10 +47,10 @@ CREATE TABLE IF NOT EXISTS proofs (height INTEGER PRIMARY KEY, signature TEXT, o
 """
 TABLES = {
     "links": ("id", "sealed"),
+    "routes": ("id", "sealed", "day"),  # buttons from before the key node
     "buttons": ("id", "sealed", "day"),
     "channels": ("id", "sealed"),
     "blocks": ("thread", "by_owner"),
-    "blocked": ("thread", "by_owner"),
     "reveals": ("thread", "by_owner", "day"),
     "pending": ("leaf",),
     "chain": ("height", "header", "leaves"),

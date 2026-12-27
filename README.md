@@ -62,8 +62,9 @@ gets the bot's disk or a backup, so give it its own storage, on another machine 
 
 ## Upgrading from a version without a key node
 
-Copy the database first; there is no way back. Everyone gets a new link and new `#ids`. Old links,
-blocks and channels keep working, but buttons on old messages stop.
+Existing links, `#ids`, blocks, channels and buttons stay the same. People who already had a link
+keep the older kind, which the key node does not protect: `llunchat.db.key` and a guess are enough to
+test who is behind their `#ids`. Keep that file safe.
 
 ## Test
 
@@ -87,7 +88,7 @@ What this code does:
   between the button and the key node, which destroys its part after 90 days.
 - A link's owner is stored encrypted with the link itself, and a channel with a key made from its
   owner's Telegram id, the key file and the key node.
-- `#ids` need the key node and a slow hash (scrypt), and are different for each link owner. The node
+- `#ids` need the key node (except for links older than it) and a slow hash (scrypt), and are different for each link owner. The node
   limits how fast anyone can ask, and never learns what was asked.
 - If the database is edited, or replaced by an old copy, the bot refuses to use it.
 
