@@ -77,13 +77,12 @@ async function showBlock(height) {
   const [leaf, salt, media] = location.hash.slice(1).split(".");
   const position = block.leaves.indexOf(leaf);
   const sound = await blockIsSound(block);
-  const nodes = Object.keys(block.signatures).length;
   main.replaceChildren(
     el("a", { href: "/", textContent: "← All blocks" }),
     el("h1", { textContent: `⛓ Block #${block.height}` }),
     el("p", { className: "hash", textContent: block.hash }),
     el("p", { className: sound ? "ok" : "bad", textContent: sound ? "✓ Your browser recomputed this block and it adds up." : "✗ This block does not add up." }),
-    el("p", { textContent: `${when(block)} · mined in ${(block.nonce + 1).toLocaleString()} tries · signed by ${nodes} of 3 key nodes` }),
+    el("p", { textContent: `${when(block)} · mined in ${(block.nonce + 1).toLocaleString()} tries · ${block.signature ? "signed by the key node" : "not signed yet"}` }),
     el("p", { textContent: block.cover?.bitcoin
       ? `₿ Locked in by Bitcoin block ${block.cover.bitcoin.toLocaleString()}, through block #${block.cover.height}.`
       : "₿ Waiting for Bitcoin. This usually takes a few hours." }),

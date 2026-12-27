@@ -1,20 +1,20 @@
-"""One of three key nodes. No node, and no file anywhere, ever holds the whole key.
+"""The key node: holds the secrets that a copy of the bot's database must not contain.
 
-Env: NODE_INDEX (1-3), NODE_KEY (64 hex digits, shared only with the bot), NODE_PATH, PORT.
-Each node has its own NODE_KEY, so that one node cannot pose as the bot to another.
+Run it on another machine than the bot if you can. It never sees who or what it is asked about.
+
+Env: NODE_KEY (64 hex digits, shared with the bot), NODE_PATH, PORT.
 """
 
 import datetime
-import functools
 import hashlib
 import json
 import os
+import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
 
 from nacl.exceptions import CryptoError
-from nacl.public import Box, PrivateKey, PublicKey
 from nacl.secret import SecretBox
 from nacl.signing import SigningKey
 
@@ -42,8 +42,8 @@ def today():
 
 
 class Node:
-    def __init__(self, index, path, key):
-        self.index, self.path = index, path
+    def __init__(self, path, key):
+        self.path = path
         self.wire = SecretBox(key)
         self.lock = threading.Lock()
         self.tokens, self.refilled = BURST, time.monotonic()
@@ -52,16 +52,13 @@ class Node:
                 self.state = json.load(f)
         except FileNotFoundError:
             self.state = {
-                "box": bytes(PrivateKey.generate()).hex(),
+                "secret": oprf.random_scalar(),
                 "sign": bytes(SigningKey.generate()).hex(),
-                "key": None,
-                "unconfirmed": None,
                 "days": {},
                 "ledger": None,
                 "block": None,
             }
             self.save()
-        self.box = PrivateKey(bytes.fromhex(self.state["box"]))
         self.sign = SigningKey(bytes.fromhex(self.state["sign"]))
 
     def save(self):
@@ -98,92 +95,31 @@ class Node:
 
     def info(self):
         return {
-            "box": bytes(self.box.public_key).hex(),
+            "public": oprf.base(self.state["secret"]).hex(),
             "sign": bytes(self.sign.verify_key).hex(),
-            "public": self.state["key"] and self.state["key"]["public"],
             "ledger": self.state["ledger"],
             "block": self.state["block"],
-            "days": list(self.state["days"]),
         }
-
-    # Key generation, once: every node deals a random line to the others. The key is the sum of
-    # where the lines start, and a node's share is the sum of their values at its index.
-
-    def deal(self, peers):
-        require(not self.state["key"], "already has a key")
-        start, slope = oprf.random_scalar(), oprf.random_scalar()
-        commits = [oprf.base(start).hex(), oprf.base(slope).hex()]
-        return {
-            str(j): Box(self.box, PublicKey(bytes.fromhex(peers[str(j)])))
-            .encrypt(
-                json.dumps(
-                    {"to": j, "commits": commits, "share": (start + slope * j) % oprf.L}
-                ).encode()
-            )
-            .hex()
-            for j in oprf.NODES
-        }
-
-    def finish(self, peers, deals):
-        require(not self.state["key"], "already has a key")
-        require(peers[str(self.index)] == bytes(self.box.public_key).hex(), "wrong peers")
-        share, starts, slopes = 0, [], []
-        for dealer in map(str, oprf.NODES):
-            box = Box(self.box, PublicKey(bytes.fromhex(peers[dealer])))
-            deal = json.loads(box.decrypt(bytes.fromhex(deals[dealer])))
-            require(deal["to"] == self.index, "misdirected deal")
-            start, slope = map(bytes.fromhex, deal["commits"])
-            require(oprf.is_point(start) and oprf.is_point(slope), "bad deal")
-            expected = oprf.add(start, oprf.mul(self.index, slope))
-            require(oprf.base(deal["share"]) == expected, "bad deal")
-            share = (share + deal["share"]) % oprf.L
-            starts.append(start)
-            slopes.append(slope)
-        start, slope = functools.reduce(oprf.add, starts), functools.reduce(oprf.add, slopes)
-        keys = {str(j): oprf.add(start, oprf.mul(j, slope)).hex() for j in oprf.NODES}
-        self.state["unconfirmed"] = {
-            "share": share,
-            "public": {"group": start.hex(), "keys": keys},
-        }
-        self.save()
-        return self.state["unconfirmed"]["public"]
-
-    def commit(self, public):
-        """Keep the share made with these public keys. From then on it never changes."""
-        if self.state["key"]:
-            require(self.state["key"]["public"] == public, "has another key")
-        else:
-            made = self.state["unconfirmed"]
-            require(made and made["public"] == public, "never finished this key")
-            self.state.update(key=made, unconfirmed=None)
-            self.save()
-        return {}
 
     def evaluate(self, point):
         point = bytes.fromhex(point)
-        require(self.state["key"], "no key yet")
         require(oprf.is_point(point), "bad point")
         now = time.monotonic()
         self.tokens = min(BURST, self.tokens + (now - self.refilled) * RATE)
         self.refilled = now
         require(self.tokens >= 1, "too many requests")
         self.tokens -= 1
-        result, c, s = oprf.prove(self.state["key"]["share"], point)
+        result, c, s = oprf.prove(self.state["secret"], point)
         return {"result": result.hex(), "c": c, "s": s}
 
-    # Day keys: routing data becomes unreadable everywhere once these are deleted.
-
-    def put_day(self, day, share, check):
+    def day_key(self, day):
+        """The key for one day's buttons. Once deleted, they can't be read anywhere."""
+        days = self.state["days"]
         age = (today() - datetime.date.fromisoformat(day)).days
-        require(-1 <= age <= RETENTION_DAYS, "day is over")
-        # A new day's key may need a second try. After that, only gaps can be filled.
-        require(abs(age) <= 1 or day not in self.state["days"], "already has this day")
-        self.state["days"][day] = {"share": share, "check": check}
-        self.save()
-        return {}
-
-    def get_day(self, day):
-        return {"day": self.state["days"].get(day)}
+        if day not in days and abs(age) <= 1:
+            days[day] = secrets.token_hex(32)
+            self.save()
+        return {"key": days.get(day)}
 
     # The bot's database fingerprint. The count only goes up, so an old copy is noticed.
 
@@ -199,7 +135,7 @@ class Node:
         self.save()
         return {}
 
-    # Co-signing blocks. A node never signs two blocks at one height.
+    # Co-signing blocks. The node never signs two blocks at one height.
 
     def witness(self, headers):
         last = self.state["block"] or {"height": 0, "hash": bytes(32).hex()}
@@ -222,9 +158,7 @@ class Node:
         return {"signatures": signatures}
 
 
-OPERATIONS = {
-    "info", "deal", "finish", "commit", "evaluate", "put_day", "get_day", "record", "witness",
-}  # fmt: skip
+OPERATIONS = {"info", "evaluate", "day_key", "record", "witness"}
 
 
 def serve(node, port):
@@ -253,12 +187,5 @@ def serve(node, port):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    index = int(os.environ["NODE_INDEX"])
-    if index not in oprf.NODES:
-        raise SystemExit("NODE_INDEX must be 1, 2 or 3")
-    node = Node(
-        index,
-        os.environ.get("NODE_PATH", f"node{index}.key"),
-        bytes.fromhex(os.environ["NODE_KEY"]),
-    )
+    node = Node(os.environ.get("NODE_PATH", "node.key"), bytes.fromhex(os.environ["NODE_KEY"]))
     serve(node, int(os.environ.get("PORT", 9000))).serve_forever()

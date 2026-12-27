@@ -1,4 +1,4 @@
-"""Curve maths for the key nodes: a 2-of-3 verifiable OPRF on edwards25519.
+"""Curve maths for the key node: a verifiable OPRF on edwards25519.
 
 libsodium does the curve operations; only the protocol around them is ours. Unaudited.
 """
@@ -9,8 +9,6 @@ import secrets
 import nacl.bindings as sodium
 
 L = 2**252 + 27742317777372353535851937790883648493  # order of the group
-NODES = (1, 2, 3)
-THRESHOLD = 2
 
 
 def random_scalar():
@@ -45,47 +43,17 @@ def hash_point(data):
     )
 
 
-# Secret sharing. A secret is f(0) for a random line f; node i holds f(i).
-
-
-def split(secret):
-    slope = random_scalar()
-    return {i: (secret + slope * i) % L for i in NODES}
-
-
-def weights(ids, at=0):
-    """What to multiply each share by so that they add up to f(at)."""
-    out = {}
-    for i in ids:
-        out[i] = 1
-        for j in ids:
-            if j != i:
-                out[i] = out[i] * (j - at) * pow(j - i, -1, L) % L
-    return out
-
-
-def join(shares, at=0):
-    return sum(w * shares[i] for i, w in weights(shares, at).items()) % L
-
-
-def join_points(points):
-    first, *rest = (mul(w, points[i]) for i, w in weights(points).items())
-    for point in rest:
-        first = add(first, point)
-    return first
-
-
-# Proof that a node used its real share: log_G(key) == log_point(result).
+# Proof that the node used its real key: log_G(key) == log_point(result).
 
 
 def challenge(*points):
     return int.from_bytes(hashlib.sha512(b"llunchat dleq:" + b"".join(points)).digest(), "little") % L
 
 
-def prove(share, point):
-    r, result = random_scalar(), mul(share, point)
-    c = challenge(base(share), point, result, base(r), mul(r, point))
-    return result, c, (r + c * share) % L
+def prove(secret, point):
+    r, result = random_scalar(), mul(secret, point)
+    c = challenge(base(secret), point, result, base(r), mul(r, point))
+    return result, c, (r + c * secret) % L
 
 
 def verify(key, point, result, c, s):

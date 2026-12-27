@@ -16,7 +16,7 @@ ROWS = 50
 
 
 def describe(row):
-    height, raw, leaves, signatures, ots = row
+    height, raw, leaves, signature, ots = row
     header = chain.Header.unpack(raw)
     return {
         "height": height,
@@ -27,13 +27,13 @@ def describe(row):
         "nonce": header.nonce,
         "header": raw.hex(),
         "leaves": [leaves[i : i + 32].hex() for i in range(0, len(leaves), 32)],
-        "signatures": json.loads(signatures or "{}"),
+        "signature": signature,
         "bitcoin": chain.bitcoin_height(ots) if ots else None,
         "anchored": ots is not None,
     }
 
 
-SELECT = "SELECT height, header, leaves, signatures, ots FROM chain LEFT JOIN proofs USING (height) "
+SELECT = "SELECT height, header, leaves, signature, ots FROM chain LEFT JOIN proofs USING (height) "
 
 
 def answer(db, path):

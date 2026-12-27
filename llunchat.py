@@ -15,6 +15,7 @@ import traceback
 from typing import NamedTuple
 from urllib.parse import quote
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telegram import InlineKeyboardButton as Button
 from telegram import InlineKeyboardMarkup, MessageEntity, ReplyParameters, Update
@@ -32,9 +33,9 @@ from telegram.helpers import mention_html
 
 import chain
 import explorer
-from cluster import Cluster, Unavailable, agreed
 from keynode import RETENTION_DAYS, today  # buttons stop working after RETENTION_DAYS
 from ledger import Ledger, Tampered
+from nodeclient import NodeClient, Unavailable
 
 log = logging.getLogger("llunchat")
 
@@ -95,17 +96,17 @@ async def cached(data, name, compute):
 
 
 async def slow_hash(data, *parts):
-    """Slow, and needs two key nodes: the pepper alone is useless for testing a suspect."""
+    """Slow, and needs the key node: the pepper alone is useless for testing a suspect."""
 
     async def compute():
         raw = ":".join(map(str, parts)).encode()
-        return await scrypt(data, raw + await data["cluster"].evaluate(raw))
+        return await scrypt(data, raw + await data["node"].evaluate(raw))
 
     return await cached(data, parts, compute)
 
 
 async def old_hash(data, *parts):
-    """What slow_hash was before the key nodes. Only for finding rows saved back then."""
+    """What slow_hash was before the key node. Only for finding rows saved back then."""
     raw = ":".join(map(str, parts)).encode()
     return await cached(data, ("old", *parts), lambda: scrypt(data, raw))
 
@@ -116,7 +117,7 @@ async def thread_id(data, owner_id, anon_id):
 
 
 async def move_old_blocks(data, owner_id, anon_id, thread):
-    """Keep blocks from before the key nodes, which changed every #id."""
+    """Keep blocks from before the key node, which changed every #id."""
     ledger = data["ledger"]
     if not ledger.db.execute("SELECT 1 FROM blocks LIMIT 1").fetchone():
         return
@@ -168,7 +169,7 @@ def find_channel(db, key):
 
 
 async def channel_keys(data, user_id):
-    """The current key, then the one used before the key nodes existed."""
+    """The current key, then the one used before the key node existed."""
     return [(await h(data, "channel", user_id)).hex() for h in (slow_hash, old_hash)]
 
 
@@ -193,7 +194,7 @@ async def seal_route(data, key, route):
     """A database row for a button."""
     day = str(today())
     raw = ROUTE.pack(*route._replace(thread=route.thread.encode()))
-    sealed = cipher(key, await data["cluster"].day_key(day)).encrypt(NONCE, raw, None)
+    sealed = cipher(key, await data["node"].day_key(day)).encrypt(NONCE, raw, None)
     return "buttons", (row_id(key), sealed, day)
 
 
@@ -203,10 +204,14 @@ async def open_route(data, key, user_id):
     ).fetchone()
     if not row or row[1] < oldest_day():
         return None
-    day_key = await data["cluster"].day_key(row[1])
+    day_key = await data["node"].day_key(row[1])
     if not day_key:
         return None
-    route = Route(*ROUTE.unpack(cipher(key, day_key).decrypt(NONCE, row[0], None)))
+    try:
+        raw = cipher(key, day_key).decrypt(NONCE, row[0], None)
+    except InvalidTag:  # the key node was restored from a backup and made a new key for that day
+        return None
+    route = Route(*ROUTE.unpack(raw))
     # Callback data can be forged, so check the button belongs to this user.
     return route._replace(thread=route.thread.decode()) if route.me == user_id else None
 
@@ -290,15 +295,15 @@ Never stored: your messages, your name, or a list of who uses the bot.
 
 If you made a link: your Telegram id is stored, sealed with the link itself. Someone with both your link and a copy of the database could read it. This does not expire.
 
-Where each button leads: sealed, with the key split between your button and three key nodes. It is destroyed after 90 days.
+Where each button leads: sealed, with half of the key in your button and half in a separate key node, which destroys its half after 90 days.
 
-Your channel, if you connect one: sealed with a key that takes your Telegram id and two key nodes to work out.
+Your channel, if you connect one: sealed with a key that takes your Telegram id and the key node to work out.
 
 Blocks and unanswered reveal requests: stored under the #id, not a name.
 
 Public: a fingerprint of each message on the chain, mixed with decoys. Tap ⛓ to find yours and check that its text was not altered. Attachments can't be checked there. Anyone can see roughly how busy the bot is.
 
-Key nodes: they see when something is saved, but not who or what.
+The key node sees when something is saved, but not who or what.
 
 Whoever receives your message can read it, copy it and post it to their channel.
 
@@ -443,8 +448,8 @@ def chain_end(data):
         "SELECT height, header FROM chain ORDER BY height DESC LIMIT 1"
     ).fetchone()
     end = (last[0], hashlib.sha256(last[1]).digest()) if last else (0, bytes(32))
-    # After restoring a backup, carry on from the last block that the key nodes signed.
-    resume = data["cluster"].config.get("resume")
+    # After restoring a backup, carry on from the last block that the key node signed.
+    resume = data["node"].config.get("resume")
     if resume and resume["height"] > end[0]:
         return resume["height"], bytes.fromhex(resume["hash"])
     return end
@@ -521,7 +526,7 @@ async def on_message(update: Update, context: Context):
 async def show_place(data, query, route):
     db = data["ledger"].db
     found = db.execute(
-        "SELECT height, header, leaves, signatures FROM chain LEFT JOIN proofs USING (height)"
+        "SELECT height, header, leaves, signature FROM chain LEFT JOIN proofs USING (height)"
         " WHERE height >= ? AND instr(leaves, ?) ORDER BY height LIMIT 1",
         (route.height, route.leaf),
     ).fetchone()
@@ -532,7 +537,7 @@ async def show_place(data, query, route):
         )
         return
     await query.answer()
-    height, header, leaves, signatures = found
+    height, header, leaves, signature = found
     position, size = leaves.index(route.leaf) // 32 + 1, len(leaves) // 32
     anchor = db.execute(
         "SELECT ots FROM proofs WHERE height >= ? AND ots IS NOT NULL ORDER BY height LIMIT 1",
@@ -543,7 +548,7 @@ async def show_place(data, query, route):
         f"⛓ Block #{height:,} · position {position} of {size}\n"
         f"<code>{hashlib.sha256(header).hexdigest()}</code>\n\n"
         f"⛏ Mined in {chain.Header.unpack(header).nonce + 1:,} tries\n"
-        f"✍️ Signed by {len(json.loads(signatures or '{}'))} of 3 key nodes\n"
+        + ("✍️ Signed by the key node\n" if signature else "✍️ Not signed yet\n")
         + (f"₿ Locked in by Bitcoin block {bitcoin:,}" if bitcoin else "₿ Waiting for Bitcoin")
     )
     site = data.get("explorer_url")
@@ -708,26 +713,24 @@ async def collect_signatures(data, header):
         )
         return [raw for (raw,) in rows]
 
-    for height, signatures in (await data["cluster"].witness(header, headers)).items():
-        old = db.execute("SELECT signatures FROM proofs WHERE height = ?", (height,)).fetchone()
-        merged = json.dumps(json.loads(old and old[0] or "{}") | signatures)
+    for height, signature in (await data["node"].witness(header, headers)).items():
         db.execute(
-            "INSERT INTO proofs (height, signatures) VALUES (?, ?)"
-            " ON CONFLICT (height) DO UPDATE SET signatures = excluded.signatures",
-            (height, merged),
+            "INSERT INTO proofs (height, signature) VALUES (?, ?)"
+            " ON CONFLICT (height) DO UPDATE SET signature = excluded.signature",
+            (height, signature),
         )
 
 
 async def seal_block(data):
-    """Mine everything waiting into a block and have the key nodes sign it."""
+    """Mine everything waiting into a block and have the key node sign it."""
     ledger = data["ledger"]
     db = ledger.db
     last = db.execute(
-        "SELECT header, signatures FROM chain LEFT JOIN proofs USING (height)"
+        "SELECT header, signature FROM chain LEFT JOIN proofs USING (height)"
         " ORDER BY height DESC LIMIT 1"
     ).fetchone()
-    if last and len(json.loads(last[1] or "{}")) < len(data["cluster"].urls):
-        await collect_signatures(data, last[0])  # nodes can't go back once the next is signed
+    if last and not last[1]:
+        await collect_signatures(data, last[0])  # the node can't go back once the next is signed
     waiting = [leaf for (leaf,) in db.execute("SELECT leaf FROM pending")]
     leaves = chain.pad(waiting)
     height, prev = chain_end(data)
@@ -765,7 +768,7 @@ async def save_config(data, config):
     ledger = data["ledger"]
     old = [("config", row) for row in ledger.db.execute("SELECT value FROM config")]
     await ledger.change(add=[("config", (json.dumps(config),))], remove=old)
-    data["cluster"].config = config
+    data["node"].config = config
 
 
 async def housekeeping(data):
@@ -777,7 +780,6 @@ async def housekeeping(data):
     await ledger.change(
         remove=[("buttons", row) for row in buttons] + [("reveals", row) for row in reveals]
     )
-    await data["cluster"].maintain()
 
 
 async def forever(seconds, *jobs):
@@ -793,29 +795,20 @@ async def forever(seconds, *jobs):
 
 
 async def begin(data, accept=False):
-    """Check the database against the key nodes, creating the shared key on the first run."""
-    ledger, cluster = data["ledger"], data["cluster"]
+    """Check that the database and the key node belong together."""
+    ledger, node = data["ledger"], data["node"]
     await ledger.verify(accept)
-    infos = await cluster.all("info")
-    public = agreed([info["public"] for info in infos.values()])
+    info = await node.call("info")
     row = ledger.db.execute("SELECT value FROM config").fetchone()
-    config = json.loads(row[0]) if row else None
-    if not config and public:  # a database from before the key, or a first run that was cut short
-        cluster.check_public(public)
-        config = {"public": public, "sign": {str(i): "" for i in cluster.urls}}
-        config["sign"] |= {str(i): info["sign"] for i, info in infos.items()}
-        await save_config(data, config)
-    if not config:
-        await cluster.create_key(lambda new: save_config(data, new))
+    if not row:
+        await save_config(data, {"public": info["public"], "sign": info["sign"]})
         return
-    if missing := [i for i in infos if not config["sign"][str(i)]]:
-        config["sign"] |= {str(i): infos[i]["sign"] for i in missing}
-        await save_config(data, config)
-    cluster.config = config
-    await cluster.confirm_key()
-    signed = agreed([info["block"] for info in infos.values()])
+    node.config = json.loads(row[0])
+    if node.config["public"] != info["public"]:
+        raise Tampered("the key node has a different key and must be restored from its backup")
+    signed = info["block"]
     if accept and signed and signed["height"] > chain_end(data)[0]:
-        await save_config(data, config | {"resume": signed})
+        await save_config(data, node.config | {"resume": signed})
 
 
 async def on_start(app):
@@ -825,16 +818,16 @@ async def on_start(app):
             await begin(data, accept="--accept-database" in sys.argv)
             break
         except Unavailable:
-            log.warning("Waiting for the key nodes")
+            log.warning("Waiting for the key node")
             await asyncio.sleep(5)
         except Tampered as e:
             data["stopped"] = (
-                f"Not starting: {e}. If you restored a backup on purpose, start once with"
+                f"Not starting: {e}. If you just restored a backup, start once with"
                 " --accept-database."
             )
             break
     else:
-        data["stopped"] = "Not starting: the key nodes can't be reached."
+        data["stopped"] = "Not starting: the key node can't be reached."
     if "stopped" in data:
         raise SystemExit  # run_polling swallows this, so main() reports the reason
     data["tasks"] = [
@@ -866,12 +859,12 @@ def main():
     )
     path = os.environ.get("DB_PATH", "llunchat.db")
     try:
-        nodes, keys = os.environ["KEY_NODES"].split(","), os.environ["NODE_KEYS"].split(",")
+        url, node_key = os.environ["KEY_NODE"], os.environ["NODE_KEY"]
     except KeyError as e:
         raise SystemExit(f"Set {e.args[0]}; see the README") from None
-    app.bot_data["cluster"] = Cluster(nodes, [bytes.fromhex(key) for key in keys])
+    app.bot_data["node"] = NodeClient(url, bytes.fromhex(node_key))
     app.bot_data["pepper"] = load_pepper(path + ".key")
-    app.bot_data["ledger"] = Ledger(path, app.bot_data["cluster"], app.bot_data["pepper"])
+    app.bot_data["ledger"] = Ledger(path, app.bot_data["node"], app.bot_data["pepper"])
     app.bot_data["hashes"] = {}
     app.bot_data["explorer_url"] = os.environ.get("EXPLORER_URL", "").rstrip("/")
     explorer.serve(path, int(os.environ.get("EXPLORER_PORT", 8080)))

@@ -1,7 +1,7 @@
 """The message chain: salted commitments, Merkle trees, a little mining, and Bitcoin anchors.
 
 Our own proof of work is decoration: anyone could redo it. What makes history hard to rewrite is
-the key nodes' signatures and, once confirmed, Bitcoin's proof of work via OpenTimestamps.
+the key node's signatures and, once confirmed, Bitcoin's proof of work via OpenTimestamps.
 """
 
 import hashlib

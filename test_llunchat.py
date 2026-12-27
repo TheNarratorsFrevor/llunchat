@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import chain
 import llunchat
-from test_cluster import LocalCluster
+from test_node import LocalNode
 
 OWNER, ANON, STRANGER = 111111111, 222222222, 333333333
 CHANNEL = -1001234567890
@@ -25,14 +25,14 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name, "test.db")
-        self.cluster = LocalCluster(folder.name)
-        self.ledger = llunchat.Ledger(self.path, self.cluster, PEPPER)
+        self.node = LocalNode(folder.name)
+        self.ledger = llunchat.Ledger(self.path, self.node, PEPPER)
         self.addCleanup(self.ledger.close)
         self.db = self.ledger.db
         self.bot = AsyncMock(username="llunchat_bot")
         self.data = {
             "ledger": self.ledger,
-            "cluster": self.cluster,
+            "node": self.node,
             "pepper": PEPPER,
             "pending": {},
             "hashes": {},
@@ -261,7 +261,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         for user, button in chain_buttons:
             shown = (await self.press(user, button)).message.reply_text.call_args
             self.assertIn("Block #1 ", shown.args[0])
-            self.assertIn("Signed by 3 of 3", shown.args[0])
+            self.assertIn("Signed by the key node", shown.args[0])
             urls.add(shown.kwargs["reply_markup"].inline_keyboard[0][0].url)
         self.assertEqual(len(urls), 1)  # both sides see the same place
         leaf, salt, media = map(bytes.fromhex, urls.pop().partition("#")[2].split("."))
@@ -372,24 +372,25 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.path.write_bytes(backup)
 
         data = self.data | {"hashes": {}}
-        data["ledger"] = llunchat.Ledger(self.path, self.cluster, PEPPER)
+        data["ledger"] = llunchat.Ledger(self.path, self.node, PEPPER)
         self.addCleanup(data["ledger"].close)
         with self.assertRaises(llunchat.Tampered):
             await llunchat.begin(data)
         await llunchat.begin(data, accept=True)
         self.assertEqual(thread, await llunchat.thread_id(data, OWNER, ANON))
         await llunchat.seal_block(data)
-        height, signatures = data["ledger"].db.execute(
-            "SELECT height, signatures FROM proofs ORDER BY height DESC LIMIT 1"
+        height, signature = data["ledger"].db.execute(
+            "SELECT height, signature FROM proofs ORDER BY height DESC LIMIT 1"
         ).fetchone()
-        self.assertEqual((height, len(llunchat.json.loads(signatures))), (5, 3))
+        self.assertEqual(height, 5)
+        self.assertTrue(signature)
 
     async def test_lost_signature_is_collected_later(self):
         await llunchat.seal_block(self.data)
         self.db.execute("DELETE FROM proofs")  # stopped before saving them
         await llunchat.seal_block(self.data)
-        rows = self.db.execute("SELECT signatures FROM proofs ORDER BY height").fetchall()
-        self.assertEqual([len(llunchat.json.loads(s)) for (s,) in rows], [3, 3])
+        rows = self.db.execute("SELECT height FROM proofs WHERE signature IS NOT NULL")
+        self.assertEqual(rows.fetchall(), [(1,), (2,)])
 
     async def test_refusing_to_start_says_why(self):
         app = NS(bot_data={"ledger": None})
@@ -400,24 +401,29 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_buttons_die_with_their_day_key(self):
         msg = await self.first_message()
-        for node in self.cluster.nodes.values():
-            node.state["days"].clear()
-        self.cluster.day_keys.clear()
+        self.node.node.state["days"].clear()
+        self.node.day_keys.clear()
         real, llunchat.today = llunchat.today, lambda: real() + llunchat.datetime.timedelta(days=2)
         self.addCleanup(setattr, llunchat, "today", real)
-        with mock.patch("cluster.today", llunchat.today):
+        with mock.patch("nodeclient.today", llunchat.today):
             query = await self.press(OWNER, self.buttons(msg.copy.call_args)["reply"])
         query.answer.assert_awaited_once_with("This button no longer works.")
 
-    async def test_works_with_a_node_down(self):
-        self.cluster.down.add(2)
-        msg = await self.first_message()
-        msg.copy.assert_awaited_once()
-        await llunchat.seal_block(self.data)
-        self.cluster.down.clear()
-        await llunchat.seal_block(self.data)  # node 2 catches up on both blocks
-        rows = self.db.execute("SELECT signatures FROM proofs ORDER BY height").fetchall()
-        self.assertEqual([len(llunchat.json.loads(s)) for (s,) in rows], [3, 3])
+    async def test_message_is_not_sent_while_the_node_is_down(self):
+        await self.start(ANON, await self.link(OWNER))
+        self.node.down = True
+        with self.assertRaises(llunchat.Unavailable):
+            await self.send(ANON)
+        self.node.down = False
+        (await self.send(ANON)).copy.assert_awaited_once()
+
+    async def test_wiped_node_is_noticed(self):
+        await self.first_message()
+        self.node.path.unlink()
+        self.node.restart()
+        for accept in (False, True):
+            with self.assertRaises(llunchat.Tampered):
+                await llunchat.begin(self.data, accept)
 
     async def test_explorer_shows_only_the_chain(self):
         await self.first_message()
