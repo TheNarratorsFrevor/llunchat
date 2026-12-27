@@ -1,0 +1,26 @@
+when:
+  - event: push
+    branch: main
+  - event: [pull_request, tag, manual]
+
+steps:
+  - name: test
+    image: python:3.14-slim
+    commands:
+      - pip install --quiet --root-user-action=ignore -r requirements.txt
+      - python -m unittest
+
+  # Only version tags (v1.2.3) publish an image, so pull requests never touch the secrets.
+  - name: publish
+    image: woodpeckerci/plugin-kaniko:2.3.5
+    settings:
+      registry: git.nulliche.dev
+      repo: narrator/llunchat
+      username:
+        from_secret: forgejo_reg_username
+      password:
+        from_secret: forgejo_reg_password
+      auto_tag: true
+    when:
+      - event: tag
+        ref: refs/tags/v*

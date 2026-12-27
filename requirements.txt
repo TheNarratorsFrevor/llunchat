@@ -1,0 +1,2 @@
+cryptography==51.0.1
+python-telegram-bot==22.8
