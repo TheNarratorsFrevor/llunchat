@@ -175,8 +175,8 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def post(self, user, data, **content):
         fields = dict.fromkeys(
-            "text caption photo video animation audio document voice entities".split()
-        )
+            "text caption photo video animation audio document voice".split()
+        ) | {"entities": (), "caption_entities": ()}
         message = AsyncMock(**(fields | content))
         query = AsyncMock(data=data, from_user=NS(id=user), message=message)
         await llunchat.on_button(NS(callback_query=query), self.context())
@@ -187,7 +187,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_chat.return_value = NS(id=CHANNEL, type="channel", title="Mine")
         msg = await self.first_message()
         button = self.buttons(msg.copy.call_args)["post"]
-        label = f"This message is sent by {llunchat.tag(await llunchat.thread_id(self.data, OWNER, ANON))}"
+        label = f"Sent by {llunchat.tag(await llunchat.thread_id(self.data, OWNER, ANON))}"
 
         query = await self.post(OWNER, button, text="hi")
         self.assertIn("/channel", query.answer.call_args.args[0])
@@ -202,6 +202,12 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_message.call_args.args, (CHANNEL, f"hi\n\n{label}"))
         keyboard = query.edit_message_reply_markup.call_args.args[0]
         self.assertNotIn("post", self.buttons(NS(kwargs={"reply_markup": keyboard})))
+
+        await self.post(OWNER, button, text="👋", entities=("bold",))  # 👋 counts as two
+        bold, quote, italic = self.bot.send_message.call_args.kwargs["entities"]
+        self.assertEqual(bold, "bold")
+        self.assertEqual((quote.type, quote.offset, quote.length), ("blockquote", 4, len(label)))
+        self.assertEqual((italic.type, italic.offset, italic.length), ("italic", 4, 7))
 
         query = await self.post(OWNER, button, caption="look", photo=["photo"])
         self.assertEqual(query.message.copy.call_args.kwargs["caption"], f"look\n\n{label}")
