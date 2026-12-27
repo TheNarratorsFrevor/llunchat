@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telegram import InlineKeyboardButton as Button
-from telegram import InlineKeyboardMarkup, ReplyParameters, Update
+from telegram import InlineKeyboardMarkup, MessageEntity, ReplyParameters, Update
 from telegram.constants import ChatMemberStatus, ChatType, MessageLimit
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
@@ -277,23 +277,44 @@ async def channel_command(update: Update, context: Context):
     await reply(f"✅ Connected to {chat.title}. Tap 📢 under a message to post it there.")
 
 
+def utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2  # how Telegram counts characters
+
+
+def signature(label, offset=0):
+    """Formatting for "Sent by #id": a quote, with the words in italics."""
+    return [
+        MessageEntity(MessageEntity.BLOCKQUOTE, offset, utf16_length(label)),
+        MessageEntity(MessageEntity.ITALIC, offset, len("Sent by")),
+    ]
+
+
 async def post_to_channel(bot, channel, msg, label):
     """Post a delivered message with its #id, in one post where Telegram allows it."""
     body = msg.text or msg.caption
-    signed = f"{body}\n\n{label}" if body else label
-    size = len(signed.encode("utf-16-le")) // 2  # how Telegram counts characters
+    before = f"{body}\n\n" if body else ""
+    signed, signed_entities = before + label, signature(label, utf16_length(before))
+    size = utf16_length(signed)
     if msg.text and size <= MessageLimit.MAX_TEXT_LENGTH:
         await bot.send_message(
-            channel, signed, entities=msg.entities, link_preview_options=msg.link_preview_options
+            channel,
+            signed,
+            entities=[*msg.entities, *signed_entities],
+            link_preview_options=msg.link_preview_options,
         )
     elif (
         msg.photo or msg.video or msg.animation or msg.audio or msg.document or msg.voice
     ) and size <= MessageLimit.CAPTION_LENGTH:
-        await msg.copy(channel, caption=signed, caption_entities=msg.caption_entities)
+        await msg.copy(
+            channel, caption=signed, caption_entities=[*msg.caption_entities, *signed_entities]
+        )
     else:  # stickers and the like, or no room left
         post = await msg.copy(channel)
         await bot.send_message(
-            channel, label, reply_parameters=ReplyParameters(post.message_id)
+            channel,
+            label,
+            entities=signature(label),
+            reply_parameters=ReplyParameters(post.message_id),
         )
 
 
@@ -310,7 +331,7 @@ async def on_post(query, context, route, key):
         # Checked every time: they may have stopped being an admin.
         if not await can_post(context.bot, channel, route.me):
             raise Forbidden("not an admin")
-        label = f"This message is sent by {tag(route.thread)}"
+        label = f"Sent by {tag(route.thread)}"
         await post_to_channel(context.bot, channel, query.message, label)
     except (BadRequest, Forbidden):
         await query.answer(
